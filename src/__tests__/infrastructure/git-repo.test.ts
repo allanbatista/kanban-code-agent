@@ -59,6 +59,32 @@ describe('GitRepo', () => {
     expect(existsSync(integration)).toBe(false);
   });
 
+  it('recupera o HEAD podado de um worktree legado sem tocar nos arquivos locais', () => {
+    dir = mkdtempSync(join(tmpdir(), 'kca-git-legacy-'));
+    const remote = join(dir, 'origin');
+    const mirror = join(dir, 'mirror.git');
+    const tree = join(dir, 'worktree');
+    const branch = 'kca/antigo/feature';
+    git(dir, ['init', '-b', 'main', remote]);
+    const repo = new GitRepo();
+    writeFileSync(join(remote, 'base'), 'base');
+    repo.commitAll(remote, 'base');
+    git(dir, ['clone', '--mirror', remote, mirror]);
+    git(mirror, ['worktree', 'add', '-b', branch, tree, 'main']);
+    writeFileSync(join(tree, 'feature'), 'commit do agente');
+    const sha = repo.commitAll(tree, 'trabalho local');
+    writeFileSync(join(tree, 'rascunho'), 'conteúdo ainda não commitado');
+    git(mirror, ['fetch', '--prune', 'origin']);
+    expect(() => git(tree, ['rev-parse', '--verify', 'HEAD'])).toThrow();
+
+    repo.ensureMirror(remote, mirror);
+    repo.addWorktree(mirror, tree, branch, 'refs/remotes/origin/main');
+    expect(git(tree, ['rev-parse', 'HEAD'])).toBe(sha);
+    expect(readFileSync(join(tree, 'rascunho'), 'utf8')).toBe('conteúdo ainda não commitado');
+    repo.ensureMirror(remote, mirror);
+    expect(git(mirror, ['rev-parse', branch])).toBe(sha);
+  });
+
   it('push usa GIT_ASKPASS sem gravar token em git config', () => {
     dir = mkdtempSync(join(tmpdir(), 'kca-git-askpass-'));
     const gitBin = join(dir, 'git');

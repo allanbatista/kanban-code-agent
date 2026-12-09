@@ -115,14 +115,7 @@ export function registerProjectRoutes(fastify: FastifyInstance, orquestrator: Or
 
     let project;
     try {
-      project = orquestrator.updateProject(params.data.id, {
-        name: body.data.name,
-        description: body.data.description,
-        gitUrl: body.data.gitUrl,
-        defaultBranch: body.data.defaultBranch,
-        autoMerge: body.data.autoMerge,
-        devcontainerPath: body.data.devcontainerPath,
-      });
+      project = orquestrator.updateProject(params.data.id, body.data);
     } catch (error) {
       return reply.status(400).send({
         error: 'Failed to update project',

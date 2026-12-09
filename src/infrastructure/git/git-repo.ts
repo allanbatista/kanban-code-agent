@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { redactSecrets } from '../security/credentials.js';
 
@@ -37,23 +37,43 @@ export class GitRepo {
   ensureMirror(gitUrl: string, mirrorDir: string): void {
     if (existsSync(mirrorDir)) {
       this.git([`--git-dir=${mirrorDir}`, 'remote', 'set-url', 'origin', gitUrl]);
-      this.fetch(mirrorDir);
-      return;
+    } else {
+      this.git(['clone', '--bare', gitUrl, mirrorDir]);
     }
-    this.git(['clone', '--mirror', gitUrl, mirrorDir]);
+    this.fetch(mirrorDir);
   }
 
   fetch(mirrorDir: string): void {
-    this.git([`--git-dir=${mirrorDir}`, 'fetch', '--prune', 'origin']);
+    // Migra também mirrors antigos antes do primeiro prune. Apenas refs remotas
+    // pertencem ao fetch. Os branches locais continuam presos aos seus worktrees.
+    const repository = `--git-dir=${mirrorDir}`;
+    this.git([repository, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+    this.git([repository, 'config', 'remote.origin.mirror', 'false']);
+    this.git([repository, 'fetch', '--prune', 'origin']);
   }
 
-  addWorktree(mirrorDir: string, worktreeDir: string, branch: string, startPoint: string): WorktreeResult {
+  addWorktree(mirrorDir: string, worktreeDir: string, branch: string, startPoint: string, recordedHead?: string): WorktreeResult {
     const baseSha = this.revParse(mirrorDir, startPoint);
+    const repository = `--git-dir=${mirrorDir}`;
+    const ref = `refs/heads/${branch}`;
+    const head = this.git([repository, 'rev-parse', '--verify', '--quiet', ref], { ignoreError: true }).trim();
     if (existsSync(worktreeDir)) {
+      const currentRef = this.git(['-C', worktreeDir, 'symbolic-ref', 'HEAD']).trim();
+      if (currentRef !== ref) throw new Error(`Worktree ${worktreeDir} aponta para ${currentRef}, esperado ${ref}`);
+      if (!head) {
+        // O prune legado podia apagar o branch em uso. O reflog de HEAD do
+        // worktree preserva inclusive commits feitos diretamente pelo agente.
+        const reflog = this.git(['-C', worktreeDir, 'rev-parse', '--git-path', 'logs/HEAD']).trim();
+        const lastLine = existsSync(reflog) ? readFileSync(reflog, 'utf8').trimEnd().split('\n').at(-1) : undefined;
+        const recovered = lastLine?.split(' ')[1] || recordedHead;
+        if (!recovered) throw new Error(`Sem revisão registrada para recuperar o worktree ${branch}`);
+        this.git([repository, 'update-ref', ref, this.revParse(mirrorDir, `${recovered}^{commit}`), '']);
+      }
       return { branch, baseSha, created: false };
     }
-    this.git([`--git-dir=${mirrorDir}`, 'worktree', 'add', '-B', branch, worktreeDir, startPoint]);
-    return { branch, baseSha, created: true };
+    const checkout = head ? [worktreeDir, branch] : ['-b', branch, worktreeDir, recordedHead ?? baseSha];
+    this.git([repository, 'worktree', 'add', ...checkout]);
+    return { branch, baseSha: this.head(worktreeDir), created: true };
   }
 
   removeWorktree(mirrorDir: string, worktreeDir: string): void {
@@ -73,7 +93,7 @@ export class GitRepo {
     this.git(['-C', worktreeDir, 'config', 'user.name', 'Kanban Code Agent']);
     this.git(['-C', worktreeDir, 'config', 'user.email', 'kca@example.invalid']);
     this.git(['-C', worktreeDir, 'add', '-A']);
-    if (this.hasChanges(worktreeDir)) {
+    if (this.hasChanges(worktreeDir) || this.merging(worktreeDir)) {
       this.git(['-C', worktreeDir, 'commit', '-m', message]);
     }
     return this.git(['-C', worktreeDir, 'rev-parse', 'HEAD']).trim();
@@ -83,14 +103,22 @@ export class GitRepo {
     return Boolean(this.git(['-C', worktreeDir, 'status', '--porcelain']).trim());
   }
 
-  merge(worktreeDir: string, ref: string): string {
+  merging(worktreeDir: string): boolean {
+    return Boolean(this.git(['-C', worktreeDir, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { ignoreError: true }).trim());
+  }
+
+  hasUnmergedFiles(worktreeDir: string): boolean {
+    return Boolean(this.git(['-C', worktreeDir, 'ls-files', '--unmerged']).trim());
+  }
+
+  merge(worktreeDir: string, ref: string, keepConflict = false): string {
     try {
       this.git(['-C', worktreeDir, 'merge', '--no-edit', ref]);
       return this.git(['-C', worktreeDir, 'rev-parse', 'HEAD']).trim();
     } catch (error) {
-      this.git(['-C', worktreeDir, 'merge', '--abort'], { ignoreError: true });
       const message = error instanceof Error ? error.message : 'Git merge failed';
-      if (/CONFLICT|Automatic merge failed|Merge conflict/i.test(message)) {
+      if (this.hasUnmergedFiles(worktreeDir)) {
+        if (!keepConflict) this.git(['-C', worktreeDir, 'merge', '--abort']);
         throw new GitConflictError(message);
       }
       throw error;
@@ -98,7 +126,7 @@ export class GitRepo {
   }
 
   push(worktreeDir: string, remote = 'origin', ref = 'HEAD'): void {
-    // O mirror interno é clonado com --mirror, o que liga remote.<remote>.mirror=true
+    // Clones --mirror legados podem manter remote.<remote>.mirror=true
     // e faz o git recusar refspecs ("--mirror can't be combined with refspecs").
     // Desligamos o modo mirror só nesta invocação para publicar um ref específico.
     this.git(['-C', worktreeDir, '-c', `remote.${remote}.mirror=false`, 'push', remote, ref]);
@@ -110,6 +138,16 @@ export class GitRepo {
 
   revParse(mirrorDir: string, ref: string): string {
     return this.git([`--git-dir=${mirrorDir}`, 'rev-parse', ref]).trim();
+  }
+
+  contains(mirrorDir: string, candidate: string, ancestor: string): boolean {
+    return !this.git([`--git-dir=${mirrorDir}`, 'rev-list', '-1', ancestor, '--not', candidate]).trim();
+  }
+
+  publish(mirrorDir: string, gitUrl: string, branch: string, sha: string): void {
+    const ref = `refs/heads/${branch}`;
+    this.git([`--git-dir=${mirrorDir}`, 'push', '--', gitUrl, `${sha}:${ref}`]);
+    this.git([`--git-dir=${mirrorDir}`, 'update-ref', ref, sha]);
   }
 
   private git(args: string[], options: { ignoreError?: boolean } = {}): string {

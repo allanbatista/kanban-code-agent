@@ -213,7 +213,25 @@ DELETE /api/projects/:id       Remover projeto
 ```
 
 Projeto usa `slug`, `gitUrl`, `defaultBranch` e `autoMerge`. `autoMerge=false`
-para em `REVIEW`; `autoMerge=true` aprova o merge final automaticamente.
+para em `REVIEW`. Quando todos os projetos Git permitem `autoMerge`, o sistema publica o candidato automaticamente.
+
+Leia `metadata.reviewCandidate` e `metadata.reviewId` em `GET /api/tasks/:taskId`.
+O mapa contém o SHA integrado de cada projeto. O identificador distingue revisões
+quando o mesmo conteúdo voltou à avaliação ou o repositório ou a branch de destino mudou.
+O cliente pode enviar os dados da revisão exibida assim:
+
+```js
+const { reviewCandidate: candidate, reviewId } = task.metadata;
+const approval = JSON.stringify({ candidate, reviewId }); // POST /api/tasks/:taskId/approve
+const move = JSON.stringify({ status: 'COMPLETED', candidate, reviewId }); // PATCH /api/tasks/:taskId
+```
+
+Um HTTP 409 pede que o cliente releia o cartão antes de aprovar. Um avanço
+incompatível na branch de destino ou um cartão antigo sem revisões registradas
+exige nova avaliação. As tarefas sem Git continuam aceitando aprovação sem corpo.
+Após uma falha de publicação em parte dos projetos, a aprovação da mesma revisão
+pode ser repetida. O próximo preparo Git do projeto migra o mirror local
+automaticamente, preservando os branches dos worktrees.
 
 ### Settings
 ```

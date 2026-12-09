@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
-import type { Orquestrator } from '../../../application/orquestrator.js';
+import { ReviewConflictError, type Orquestrator } from '../../../application/orquestrator.js';
 import type { Task, RuntimeConfig } from '../../../domain/task.js';
 import { TASK_STATUS } from '../../../domain/types.js';
 
@@ -21,8 +21,13 @@ const createTaskBody = z.object({
   execute: z.boolean().optional(),
 });
 
+const reviewApproval = z.object({
+  reviewId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  candidate: z.record(z.string(), z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)).optional(),
+});
+
 // User-permitted status transitions: complete (Revisão→Done) or cancel.
-const updateTaskBody = z.object({
+const updateTaskBody = reviewApproval.extend({
   status: z.enum([TASK_STATUS.COMPLETED, TASK_STATUS.CANCELLED]).optional(),
   runtimeConfig: runtimeConfigSchema.optional(),
   projectIds: z.array(z.string().min(1).max(128)).optional(),
@@ -255,7 +260,11 @@ export function registerTaskRoutes(
 
     try {
       if (body.data.status === TASK_STATUS.COMPLETED) {
-        orquestrator.completeTaskByUser(params.data.taskId);
+        if (body.data.projectIds && (body.data.projectIds.length !== task.projectIds.length ||
+          body.data.projectIds.some((slug) => !task.projectIds.includes(slug)))) {
+          throw new ReviewConflictError('A vinculação de projetos mudou. Atualize os projetos e revise o cartão antes de aprovar.');
+        }
+        orquestrator.completeTaskByUser(params.data.taskId, body.data.candidate, body.data.reviewId);
       } else if (body.data.status === TASK_STATUS.CANCELLED) {
         orquestrator.cancelTask(params.data.taskId);
       }
@@ -266,7 +275,7 @@ export function registerTaskRoutes(
         orquestrator.updateTaskProjects(params.data.taskId, body.data.projectIds);
       }
     } catch (error) {
-      return reply.status(400).send({
+      return reply.status(error instanceof ReviewConflictError ? 409 : 400).send({
         error: 'Failed to update task',
         message: error instanceof Error ? error.message : String(error),
       });
@@ -305,14 +314,16 @@ export function registerTaskRoutes(
     if (!params.success) {
       return reply.status(400).send({ error: 'Invalid params', issues: params.error.issues });
     }
+    const body = reviewApproval.safeParse(request.body ?? {});
+    if (!body.success) return reply.status(400).send({ error: 'Invalid body', issues: body.error.issues });
     const task = orquestrator.tasks.get(params.data.taskId);
     if (!task) return reply.status(404).send({ error: 'Task not found' });
     if (task.status !== TASK_STATUS.REVIEW) return reply.status(409).send({ error: 'Task is not in REVIEW' });
 
     try {
-      return toTaskResponse(orquestrator.completeTaskByUser(params.data.taskId), orquestrator);
+      return toTaskResponse(orquestrator.completeTaskByUser(params.data.taskId, body.data.candidate, body.data.reviewId), orquestrator);
     } catch (error) {
-      return reply.status(400).send({
+      return reply.status(error instanceof ReviewConflictError ? 409 : 400).send({
         error: 'Failed to approve task',
         message: error instanceof Error ? error.message : String(error),
       });

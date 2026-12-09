@@ -226,7 +226,7 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
     expect(piCalls).toContain(task.taskId); // rodou pelo runner do pi.
     expect(codexChildren).toHaveLength(0); // codex nunca foi construido/spawnado.
 
-    orc.completeTaskByUser(task.taskId);
+    orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
     expect(hasEvent(orc, SWARM_EVENT_TYPE.TASK_COMPLETED, task.taskId)).toBe(true);
   });
@@ -254,7 +254,7 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
     expect(codexChildren.length).toBeGreaterThanOrEqual(1); // spawnou o app-server codex.
     expect(piCalls).toHaveLength(0); // pi nunca rodou.
 
-    orc.completeTaskByUser(task.taskId);
+    orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
   });
 
@@ -289,7 +289,7 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
     expect(capture.images[0]).toBeUndefined();
     expect(capture.stopped).toHaveLength(1); // container parado (cleanup).
 
-    orc.completeTaskByUser(task.taskId);
+    orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
   });
 
@@ -344,7 +344,7 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
     const dockerArgs = supervisor.buildDockerRunArgs('/host/data/.swarm/workers/x.sock', 'kca-x', undefined, tag!);
     expect(dockerArgs).toContain(tag);
 
-    orc.completeTaskByUser(task.taskId);
+    orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
   });
 
