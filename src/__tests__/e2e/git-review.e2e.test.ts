@@ -250,4 +250,57 @@ describe('revisão Git pela API', () => {
     }
   }, 16000);
 
+  it('publica nos origins e preserva os branches locais, em uso ou divergentes sem checkout', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kca-private-ref-'));
+    const data = join(dir, 'data');
+    const remotes = Object.fromEntries(projects.map((slug) => [slug, seedRemote(dir, slug)]));
+    const runner: AgentRunner = { async run(config) {
+      for (const slug of projects) {
+        const tree = join(config.cwd, slug);
+        if (existsSync(join(tree, '.git'))) writeFileSync(join(tree, 'delivery'), 'candidato');
+      }
+      return { output: completedDecision('Entregue.'), stats: { cost: 0 } };
+    } };
+    const orc = new Orquestrator(createDeps(data, createPiClientWithRunner(runner), AGENTS));
+    const server = await buildAndListen(orc);
+    const post = (path: string, body: unknown) => fetch(server.baseUrl + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      for (const slug of projects) orc.createProject({ name: slug, slug, gitUrl: pathToFileURL(remotes[slug]!).href });
+      const created = await post('/api/tasks', { message: 'Entregar versão', execute: true, projectIds: projects });
+      const path = '/api/tasks/' + (await created.json()).taskId;
+      const approval = await vi.waitFor(async () => {
+        const task = await (await fetch(server.baseUrl + path)).json();
+        expect(task.status).toBe('REVIEW');
+        return { reviewId: task.metadata.reviewId, candidate: task.metadata.reviewCandidate as Record<string, string> };
+      }, { timeout: 5000 });
+      const privateHeads: Record<string, string> = {};
+      for (const slug of projects) {
+        const mirror = join(data, '.swarm', 'projects', slug, 'repo.git');
+        const tree = join(dir, 'private-' + slug);
+        git(mirror, 'worktree', 'add', tree, 'main');
+        writeFileSync(join(tree, 'private'), 'alteração privada');
+        git(tree, 'add', 'private');
+        git(tree, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'privado');
+        privateHeads[slug] = git(tree, 'rev-parse', 'HEAD');
+        if (slug === 'app') writeFileSync(join(tree, 'draft'), 'rascunho local');
+        else git(mirror, 'worktree', 'remove', tree);
+      }
+      expect((await post(path + '/approve', approval)).status).toBe(200);
+      for (const slug of projects) {
+        const mirror = join(data, '.swarm', 'projects', slug, 'repo.git');
+        expect(git(mirror, 'rev-parse', 'refs/heads/main')).toBe(privateHeads[slug]);
+        expect(git(mirror, 'rev-parse', 'refs/remotes/origin/main')).toBe(approval.candidate[slug]);
+        expect(git(remotes[slug]!, 'rev-parse', 'main')).toBe(approval.candidate[slug]);
+      }
+      expect(git(join(dir, 'private-app'), 'status', '--porcelain')).toBe('?? draft');
+      expect(readFileSync(join(dir, 'private-app', 'draft'), 'utf8')).toBe('rascunho local');
+    } finally {
+      orc.shutdown();
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });

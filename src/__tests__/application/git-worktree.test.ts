@@ -118,8 +118,8 @@ describe('project git worktree', () => {
 
     orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
-    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'main:task_2.txt'])).toBe('task_2');
-    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'main:task_3.txt'])).toBe('task_3');
+    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'refs/remotes/origin/main:task_2.txt'])).toBe('task_2');
+    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'refs/remotes/origin/main:task_3.txt'])).toBe('task_3');
     // Regressão do bug "push sem caller": o merge precisa chegar ao remote real, não só ao mirror.
     expect(git(origin, ['show', 'main:task_2.txt'])).toBe('task_2');
     expect(git(origin, ['show', 'main:task_3.txt'])).toBe('task_3');

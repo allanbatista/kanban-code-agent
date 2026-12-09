@@ -147,7 +147,7 @@ export class GitRepo {
   publish(mirrorDir: string, gitUrl: string, branch: string, sha: string): void {
     const ref = `refs/heads/${branch}`;
     this.git([`--git-dir=${mirrorDir}`, 'push', '--', gitUrl, `${sha}:${ref}`]);
-    this.git([`--git-dir=${mirrorDir}`, 'update-ref', ref, sha]);
+    this.git([`--git-dir=${mirrorDir}`, 'update-ref', `refs/remotes/origin/${branch}`, sha]);
   }
 
   private git(args: string[], options: { ignoreError?: boolean } = {}): string {
