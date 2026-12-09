@@ -170,7 +170,7 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
                 Task pai
               </Button>
             )}
-            <div className="min-w-0 flex-1 pr-8 sm:pr-0">
+            <div className="min-h-8 min-w-0 flex-1 content-center pr-8 sm:min-h-0 sm:pr-0">
               {editing ? (
                 <div className="flex items-center gap-1.5">
                   <DialogTitle className="sr-only">{task.title}</DialogTitle>

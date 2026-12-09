@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -66,6 +66,34 @@ test('abre o quadro, os detalhes e o login e mantém o perfil após os retornos 
   const current = await (await fetch(origin + '/api/tasks/' + encodeURIComponent(task.taskId))).json();
   assert.equal(detail.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent, current.title);
   assert.match(dialog.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? '', /Summary/);
+
+  // Os dois frames carregam as rotas da aplicação com a largura real do telefone.
+  await writeFile(join(staticDir, 'mobile-test.html'), `<!doctype html><meta charset="utf-8">
+    <iframe title="Quadro" width="320" height="740" src="/"></iframe>
+    <iframe title="Detalhes" width="320" height="740" src="/?task=${encodeURIComponent(task.taskId)}"></iframe>
+    <output></output>
+    <script>
+      const timer = setInterval(() => {
+        const link = frames[0].document.querySelector('nav a[href="/login"]');
+        const dialog = frames[1].document.querySelector('[role="dialog"]');
+        const tab = dialog && Array.from(dialog.querySelectorAll('[role="tab"]')).find(el => el.textContent === 'Summary');
+        const close = dialog && Array.from(dialog.querySelectorAll('button')).find(el => el.textContent.trim() === 'Close');
+        if (!link || !tab || !close) return;
+        clearInterval(timer);
+        const login = link.getBoundingClientRect(), summary = tab.getBoundingClientRect(), dismiss = close.getBoundingClientRect();
+        document.querySelector('output').textContent = JSON.stringify({
+          width: frames[0].innerWidth,
+          focusRight: login.right + 4,
+          overlap: summary.left < dismiss.right && dismiss.left < summary.right &&
+            summary.top < dismiss.bottom && dismiss.top < summary.bottom,
+        });
+      }, 25);
+    </script>`);
+  const mobile = await visit('/mobile-test.html');
+  const layout = JSON.parse(mobile.querySelector('output').textContent);
+  assert.equal(layout.width, 320);
+  assert.ok(layout.focusRight <= layout.width, `Foco do login termina em ${layout.focusRight}px para ${layout.width}px`);
+  assert.equal(layout.overlap, false, 'Fechar e Summary precisam de áreas independentes');
 
   const login = await visit('/login');
   assert.equal(login.querySelector('h1')?.textContent, 'Kanban Code Agent');

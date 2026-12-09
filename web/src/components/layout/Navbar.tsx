@@ -24,7 +24,7 @@ export function Navbar() {
   return (
     <>
       <nav className="fixed top-0 left-0 right-0 z-40 h-14 backdrop-blur-md bg-black/10 border-b border-border/50 shadow-sm">
-        <div className="flex h-full items-center gap-1 px-2 sm:gap-4 sm:px-4">
+        <div className="flex h-full items-center gap-1 px-2 max-[360px]:gap-0 sm:gap-4 sm:px-4">
           <Link to="/" aria-label="Workflow" className="flex items-center gap-2 font-semibold text-foreground shrink-0">
             <Workflow className="h-5 w-5 text-primary" />
             <span className="hidden sm:inline">Workflow</span>
