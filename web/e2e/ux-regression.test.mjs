@@ -17,19 +17,30 @@ test(
   { timeout: 60000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'ux-regression-'));
+    let browser;
+    let server;
+    let orquestrator;
+    let cleanup;
+    t.after(async () => {
+      try {
+        await browser?.close();
+      } finally {
+        try {
+          await server?.close();
+        } finally {
+          orquestrator?.shutdown();
+          cleanup?.();
+          await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        }
+      }
+    });
     const staticDir = join(dir, 'dist');
     await build({ root: webRoot, build: { outDir: staticDir }, logLevel: 'silent' });
-    const { orquestrator, cleanup } = buildOrquestrator();
-    const server = createServer(orquestrator, new Logger('test', 'fatal'), { staticDir });
+    ({ orquestrator, cleanup } = buildOrquestrator());
+    server = createServer(orquestrator, new Logger('test', 'fatal'), { staticDir });
     const origin = await server.listen({ host: '127.0.0.1', port: 0 });
-    const { send, evaluate, wait, close } = await openChromeSession(dir, origin);
-    t.after(async () => {
-      await close();
-      await server.close();
-      orquestrator.shutdown();
-      cleanup();
-      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    });
+    browser = await openChromeSession(dir, origin);
+    const { send, evaluate, wait } = browser;
     const post = async (path, body) => {
       const response = await fetch(origin + path, {
         method: 'POST',
@@ -59,11 +70,11 @@ test(
       `Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Abrir Kanban')).click()`,
     );
     await wait(
-      `location.search.includes('project=alpha') && document.body.textContent.includes('Inbox') && document.body.textContent.includes('${alpha.taskId}')`,
+      `location.search.includes('project=alpha') && document.body?.textContent?.includes('Inbox') && document.body?.textContent?.includes('${alpha.taskId}')`,
     );
     await t.test('filtra as tasks do projeto', async () => {
       assert.equal(
-        await evaluate(`document.body.textContent.includes('${beta.taskId}')`),
+        await evaluate(`document.body?.textContent?.includes('${beta.taskId}')`),
         false,
         'Quadro do projeto não deve mostrar tasks de outro projeto',
       );
@@ -130,12 +141,14 @@ test(
       uploadThroughput: -1,
     });
     await send('Page.navigate', { url: origin });
-    await wait(`document.body.textContent.includes('Inbox')`);
+    await wait(`document.body?.textContent?.includes('Inbox')`);
     await t.test('Escape fecha somente o diálogo quando o menu está aberto', async (subtest) => {
-      if (!(await evaluate(`!!document.querySelector('button[aria-label="Abrir menu"]')`))) {
+      const hasMenu = await evaluate(`!!document.querySelector('button[aria-label="Abrir menu"]')`);
+      if (!hasMenu && process.env.UX_WEB_ROOT) {
         subtest.skip('Menu lateral não existe na base');
         return;
       }
+      assert.equal(hasMenu, true, 'Menu lateral deve estar disponível');
       await evaluate(`document.querySelector('button[aria-label="Abrir menu"]').click()`);
       await evaluate(`(${createSelector}).click()`);
       await wait(`!!document.querySelector('[role=dialog]')`);
@@ -184,6 +197,15 @@ test(
         ),
         'true',
       );
+    });
+    await t.test('rejeita comando CDP pendente ao encerrar sessão', async () => {
+      const command = send('Runtime.evaluate', {
+        expression: 'new Promise(() => {})',
+        awaitPromise: true,
+      });
+      const rejection = assert.rejects(command, /Sessão CDP encerrada/);
+      await browser.close();
+      await rejection;
     });
   },
 );

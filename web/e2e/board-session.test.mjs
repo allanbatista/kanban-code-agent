@@ -17,13 +17,30 @@ const webRoot = fileURLToPath(new URL('../', import.meta.url));
 
 test('abre o quadro, os detalhes e o login e mantém o perfil após os retornos OAuth e o reload', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-web-'));
+  let browser;
+  let server;
+  let orquestrator;
+  let cleanup;
+  t.after(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        orquestrator?.shutdown();
+        cleanup?.();
+        await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      }
+    }
+  });
   const staticDir = join(directory, 'dist');
   await build({ root: webRoot, build: { outDir: staticDir }, logLevel: 'silent' });
 
   process.env.SWARM_SESSION_SECRET = randomUUID();
   delete process.env.SWARM_AUTH_TOKEN;
-  const { orquestrator, cleanup } = buildOrquestrator();
-  const server = createServer(orquestrator, new Logger('test', 'fatal'), { staticDir });
+  ({ orquestrator, cleanup } = buildOrquestrator());
+  server = createServer(orquestrator, new Logger('test', 'fatal'), { staticDir });
   const origin = await server.listen({ host: '127.0.0.1', port: 0 });
   const token = new OAuthService().createSession({
     id: '73',
@@ -32,14 +49,7 @@ test('abre o quadro, os detalhes e o login e mantém o perfil após os retornos 
     avatarUrl: null,
     provider: 'github',
   });
-  const browser = await openChromeSession(directory, origin);
-  t.after(async () => {
-    await browser.close();
-    await server.close();
-    orquestrator.shutdown();
-    cleanup();
-    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  });
+  browser = await openChromeSession(directory, origin);
   await browser.send('Emulation.setDeviceMetricsOverride', {
     width: 390,
     height: 844,
@@ -63,7 +73,7 @@ test('abre o quadro, os detalhes e o login e mantém o perfil após os retornos 
     } else if (path === '/login') {
       await browser.wait(`!!document.querySelector('h1')`);
     } else {
-      await browser.wait(`document.body.textContent.includes('Inbox')`);
+      await browser.wait(`document.body?.textContent?.includes('Inbox')`);
     }
     return new JSDOM(await browser.evaluate('document.documentElement.outerHTML')).window.document;
   }
