@@ -15,6 +15,7 @@
     "dev": "tsx src/cli/index.ts",
     "dev:all": "trap 'kill 0' EXIT; npm run start:server & (cd web && npm run dev) & wait",
     "test": "vitest run",
+    "test:browser": "node --import tsx --test web/e2e/board-session.test.mjs",
     "test:watch": "vitest",
     "validate:live": "SWARM_VALIDATION=1 vitest run src/__tests__/validation/",
     "lint": "eslint src/",

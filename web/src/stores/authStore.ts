@@ -25,19 +25,17 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   handleCallback: async (token: string) => {
-    set({ loading: true });
+    set({ loading: true, token });
     try {
+      const user = await api.authMe(token);
       localStorage.setItem(AUTH_TOKEN_KEY, token);
-      set({ token });
-      const user = await api.authMe();
       set({ user, loading: false });
-      window.location.href = '/';
+      window.location.replace('/');
     } catch (err) {
       localStorage.removeItem(AUTH_TOKEN_KEY);
       set({ token: null, user: null, loading: false });
-      window.location.href = '/login?error=' + encodeURIComponent(
-        err instanceof Error ? err.message : 'Falha na autenticação'
-      );
+      const message = err instanceof Error ? err.message : 'Falha na autenticação';
+      window.location.replace('/login?error=' + encodeURIComponent(message));
     }
   },
 
@@ -52,6 +50,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   checkSession: async () => {
+    if (get().loading) return;
     const storedToken = localStorage.getItem(AUTH_TOKEN_KEY);
     if (!storedToken) {
       set({ user: null, token: null });
@@ -59,10 +58,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     set({ loading: true, token: storedToken });
     try {
-      const user = await api.authMe();
-      set({ user, loading: false });
+      const user = await api.authMe(storedToken);
+      if (get().token === storedToken) set({ user, loading: false });
     } catch {
-      // 401 or network error — clear session
+      if (get().token !== storedToken) return;
       localStorage.removeItem(AUTH_TOKEN_KEY);
       set({ user: null, token: null, loading: false });
     }

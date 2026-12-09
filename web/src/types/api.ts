@@ -151,10 +151,10 @@ export interface ApiCodexDeviceLogin {
 }
 
 export interface ApiUserProfile {
-  id: number;
+  id: string;
   login: string;
   name: string | null;
-  avatar_url: string;
+  avatar_url: string | null;
   provider: string;
 }
 

@@ -1,5 +1,5 @@
 import { useSearchParams } from 'react-router-dom';
-import { Github, AlertCircle } from 'lucide-react';
+import { AlertCircle, LogIn, Workflow } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useAuthStore } from '@/stores/authStore';
@@ -15,15 +15,15 @@ export function LoginPage() {
         <CardHeader className="text-center">
           <div className="flex justify-center mb-4">
             <div className="h-12 w-12 rounded-full bg-primary/10 flex items-center justify-center">
-              <Github className="h-6 w-6 text-primary" />
+              <Workflow className="h-6 w-6 text-primary" />
             </div>
           </div>
-          <CardTitle>Kanban Code Agent</CardTitle>
+          <CardTitle><h1>Kanban Code Agent</h1></CardTitle>
           <CardDescription>Faça login para gerenciar suas tasks</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           {error && (
-            <div className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-sm text-destructive">
+            <div role="alert" className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-sm text-destructive">
               <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
               <span>{error}</span>
             </div>
@@ -31,10 +31,10 @@ export function LoginPage() {
           <Button
             variant="default"
             size="lg"
-            className="w-full gap-2"
+            className="w-full gap-2 text-background hover:bg-primary hover:brightness-110"
             onClick={() => login('github')}
           >
-            <Github className="h-5 w-5" />
+            <LogIn className="h-5 w-5" />
             Entrar com GitHub
           </Button>
         </CardContent>

@@ -226,11 +226,11 @@ export const api = {
   // --- Auth ---
 
   authLogin(provider: string): string {
-    return `/api/auth/${provider}/login`;
+    return `${API_BASE}/api/auth/${encodeURIComponent(provider)}/login`;
   },
 
-  authMe(): Promise<ApiUserProfile | null> {
-    return request<ApiUserProfile>('/api/auth/me');
+  authMe(token: string): Promise<ApiUserProfile> {
+    return request<ApiUserProfile>('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
   },
 
   authLogout(): Promise<void> {
