@@ -222,7 +222,7 @@ export async function main(args: string[]): Promise<void> {
       throw new Error('Comando "run" requer um titulo de task. Ex: swarm run "criar servidor http"');
     }
     const runtimeConfig = buildRuntimeConfig(parsed);
-    await runTask(title, runtimeConfig, parsed.attach, parsed.simulateRestart);
+    await runTask(title, runtimeConfig, parsed.attach, parsed.simulateRestart, config);
     return;
   }
 }

@@ -58,6 +58,8 @@ Agents / Codex (opcionais):
 Credenciais Git:
 - `CREDENTIALS_DIRECTORY` ou `SWARM_GIT_TOKEN` — token Git usado via `GIT_ASKPASS`, sem gravar o token em `.swarm`
 
+Os comandos `server` e `run` mantêm um bloqueio exclusivo no diretório de dados durante a execução. Para executar instâncias simultâneas, escolha um `SWARM_DATA_DIR` por instância. Ao encerrar ou interromper o processo, o sistema operacional libera o bloqueio. O próximo processo recupera o histórico a partir do último snapshot. Se eventos incompatíveis de escritores antigos reutilizaram uma identidade, a inicialização informa os registros em conflito e preserva os dados para reconciliação.
+
 ### Modo Runner (CLI)
 
 Executa uma única task e imprime o sumário:
