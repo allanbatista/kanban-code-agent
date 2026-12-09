@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { TaskDrawer } from '../TaskDrawer';
 import { useKanbanStore } from '@/stores/kanbanStore';
 import { MOCK_TASKS } from '@/mocks/mockTasks';
@@ -92,4 +92,25 @@ describe('TaskDrawer (T07)', () => {
     expect(tabs.length).toBeGreaterThanOrEqual(4);
     expect(tabs[0]?.textContent).toMatch(/chat/i);
   });
+  it('exibe a nova revisão após 409 e só a aprova depois do segundo clique', async () => {
+    const first = { ...MOCK_TASKS[0]!, status: 'REVIEW' as const, reviewCandidate: { app: 'a'.repeat(40) }, reviewId: '1'.repeat(64) };
+    const next = { ...first, reviewCandidate: { app: 'b'.repeat(40) }, reviewId: '2'.repeat(64) };
+    const approve = vi.fn().mockRejectedValueOnce(new Error('A revisão enviada difere da atual.')).mockResolvedValue(undefined);
+    useKanbanStore.setState({
+      tasks: [first],
+      getTaskById: (id) => useKanbanStore.getState().tasks.find((task) => task.id === id),
+      fetchTasks: async () => { useKanbanStore.setState({ tasks: [next] }); },
+      approveTask: approve,
+    });
+    render(<TaskDrawer taskId={first.id} defaultTab="chat" onClose={vi.fn()} />);
+    expect(screen.getByText(first.reviewCandidate.app.slice(0, 8))).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Aprovar' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('difere da atual');
+    expect(await screen.findByText(next.reviewCandidate.app.slice(0, 8))).toBeDefined();
+    expect(approve).toHaveBeenCalledTimes(1);
+    expect(approve).toHaveBeenCalledWith(first.id, first.reviewCandidate, first.reviewId);
+    fireEvent.click(screen.getByRole('button', { name: 'Aprovar' }));
+    await waitFor(() => expect(approve).toHaveBeenLastCalledWith(next.id, next.reviewCandidate, next.reviewId));
+  });
+
 });

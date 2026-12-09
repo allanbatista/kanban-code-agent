@@ -12,6 +12,8 @@ export interface ApiTask {
   subtaskIds: string[];
   runtimeConfig: { model?: string; effort?: string; agent?: string };
   metadata: {
+    reviewCandidate?: Record<string, string>;
+    reviewId?: string;
     taskId: string;
     title: string;
     assignedTo: string;

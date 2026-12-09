@@ -71,6 +71,8 @@ export interface Task {
   waitingReason?: TaskWaitingReason;
   failureReason?: FailureReason;
   evaluationVerdict?: EvaluationVerdict;
+  reviewCandidate?: Record<string, string>;
+  reviewId?: string;
   depth: number;
   subtaskIds: string[];
   runId?: string;

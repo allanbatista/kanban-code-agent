@@ -31,6 +31,7 @@ export function KanbanBoard() {
   const { tasks, agents, fetchTasks, fetchAgents, loading, error, moveTask, cancelTask, completeTask, archiveColumn } = useKanbanStore();
   const [createOpen, setCreateOpen] = useState(false);
   const [activeTask, setActiveTask] = useState<Task | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<null | 'COMPLETED' | 'CANCELLED'>(null);
 
   useEffect(() => {
@@ -45,7 +46,12 @@ export function KanbanBoard() {
   const { handleDragStart, handleDragEnd } = useDragAndDrop({
     onMove: (taskId, target) => {
       if (target === 'cancel') cancelTask(taskId);
-      else if (target === 'done') completeTask(taskId);
+      else if (target === 'done') {
+        void completeTask(taskId, activeTask?.reviewCandidate, activeTask?.reviewId).catch((error: Error) => {
+          setReviewError(error.message);
+          void fetchTasks();
+        });
+      }
       else moveTask(taskId, target);
     },
   });
@@ -85,6 +91,7 @@ export function KanbanBoard() {
       <DndContext
         sensors={sensors}
         onDragStart={(event) => {
+          setReviewError(null);
           handleDragStart(event);
           const task = tasks.find(t => t.id === event.active.id);
           if (task) setActiveTask(task);
@@ -95,7 +102,8 @@ export function KanbanBoard() {
         }}
       >
         <div className="flex h-screen flex-col pt-14 bg-[radial-gradient(circle_at_top,rgba(124,124,255,0.06),transparent_34%)]">
-          <div className="w-full overflow-x-auto overflow-y-hidden" style={{ height: 'calc(100vh - 3.5rem)' }}>
+          {reviewError && <p role="alert" className="relative z-10 shrink-0 px-4 py-2 text-sm text-destructive">{reviewError}</p>}
+          <div className="min-h-0 w-full flex-1 overflow-x-auto overflow-y-hidden">
             {loading && tasks.length === 0 ? (
               <div className="flex h-full w-full items-center justify-center">
                 <p className="text-sm text-muted-foreground">Carregando tasks...</p>

@@ -8,6 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { StatusBadge } from './StatusBadge';
+import { ReviewRevisions } from './ReviewRevisions';
 import { TaskChatPanel } from './TaskChatPanel';
 import { TaskHistoryPanel } from './TaskHistoryPanel';
 import { TaskSummaryPanel } from './TaskSummaryPanel';
@@ -30,7 +31,7 @@ const TABS = [
 
 export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { tasks, getTaskById, setTasks, familyColors, setFamilyColor, getTaskRootId, approveTask, rejectTask } = useKanbanStore();
+  const { tasks, getTaskById, setTasks, fetchTasks, familyColors, setFamilyColor, getTaskRootId, approveTask, rejectTask } = useKanbanStore();
   const task = getTaskById(taskId);
 
   const rootId = task ? getTaskRootId(task.id) : taskId;
@@ -41,6 +42,7 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [customColor, setCustomColor] = useState(currentColor);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const colorBtnRef = useRef<HTMLButtonElement>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
   const [pickerPos, setPickerPos] = useState({ top: 0, left: 0 });
@@ -108,7 +110,11 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
     if (!task) return;
     setReviewBusy(true);
     try {
-      await approveTask(task.id);
+      setReviewError(null);
+      await approveTask(task.id, task.reviewCandidate, task.reviewId);
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : String(error));
+      await fetchTasks();
     } finally {
       setReviewBusy(false);
     }
@@ -262,6 +268,13 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
             </TabsContent>
           </div>
         </Tabs>
+
+        {task.status === 'REVIEW' && (
+          <div className="space-y-1 px-5">
+            <ReviewRevisions task={task} />
+            {reviewError && <p role="alert" className="text-sm text-destructive">{reviewError}</p>}
+          </div>
+        )}
 
         {/* Footer: agent + status + métricas */}
         <div className="flex shrink-0 items-center gap-4 border-t border-border/50 bg-background/30 backdrop-blur-sm px-5 py-2.5">

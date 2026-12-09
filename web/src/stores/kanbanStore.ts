@@ -21,8 +21,8 @@ interface KanbanState {
     execute?: boolean;
   }) => Promise<Task>;
   cancelTask: (taskId: string) => Promise<void>;
-  completeTask: (taskId: string) => Promise<void>;
-  approveTask: (taskId: string) => Promise<void>;
+  completeTask: (taskId: string, candidate?: Task['reviewCandidate'], reviewId?: string) => Promise<void>;
+  approveTask: (taskId: string, candidate?: Task['reviewCandidate'], reviewId?: string) => Promise<void>;
   rejectTask: (taskId: string, message: string) => Promise<void>;
   moveTask: (taskId: string, newAgent: string) => Promise<void>;
   sendMessage: (taskId: string, message: string) => Promise<void>;
@@ -164,30 +164,13 @@ export const useKanbanStore = create<KanbanState>((set, get) => ({
     }
   },
 
-  completeTask: async (taskId) => {
-    // Optimistic: flip to COMPLETED, restore the previous status on failure.
-    const prev = get().tasks.find((t) => t.id === taskId)?.status;
-    set((state) => ({
-      tasks: state.tasks.map((t) =>
-        t.id === taskId ? { ...t, status: 'COMPLETED' as TaskStatus } : t,
-      ),
-      error: null,
-    }));
-    try {
-      await api.updateTask(taskId, { status: 'COMPLETED' });
-    } catch (err) {
-      set((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === taskId && prev ? { ...t, status: prev } : t,
-        ),
-        error: errorMessage(err),
-      }));
-      throw err;
-    }
+  completeTask: async (taskId, candidate, reviewId) => {
+    const result = await api.updateTask(taskId, { status: 'COMPLETED', candidate, reviewId });
+    get().upsertTask(apiTaskToTask(result));
   },
 
-  approveTask: async (taskId) => {
-    const result = await api.approveTask(taskId);
+  approveTask: async (taskId, candidate, reviewId) => {
+    const result = await api.approveTask(taskId, candidate, reviewId);
     get().upsertTask(apiTaskToTask(result));
   },
 

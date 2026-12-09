@@ -71,7 +71,7 @@ export const api = {
 
   updateTask(
     taskId: string,
-    data: { status?: string; runtimeConfig?: { model?: string; effort?: string }; assignedTo?: 'inbox' | 'manager' },
+    data: { status?: string; candidate?: Record<string, string>; reviewId?: string; runtimeConfig?: { model?: string; effort?: string }; assignedTo?: 'inbox' | 'manager' },
   ): Promise<ApiTask> {
     return request<ApiTask>(`/api/tasks/${encodeURIComponent(taskId)}`, {
       method: 'PATCH',
@@ -92,9 +92,10 @@ export const api = {
     });
   },
 
-  approveTask(taskId: string): Promise<ApiTask> {
+  approveTask(taskId: string, candidate?: Record<string, string>, reviewId?: string): Promise<ApiTask> {
     return request<ApiTask>(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
       method: 'POST',
+      body: candidate ? JSON.stringify({ candidate, reviewId }) : undefined,
     });
   },
 

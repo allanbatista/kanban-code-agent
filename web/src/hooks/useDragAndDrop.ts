@@ -45,10 +45,10 @@ export function useDragAndDrop({ onMove }: UseDragAndDropOptions = {}) {
         const agentId = overId.replace('column-', '');
         onMove?.(String(active.id), agentId);
       } else {
-        // over.id é uma task — extrai assignedTo do data
-        const data = over.data.current as { type?: string; task?: { assignedTo: string } } | undefined;
-        if (data?.type === 'task' && data?.task?.assignedTo) {
-          onMove?.(String(active.id), data.task.assignedTo);
+        const data = over.data.current as { type?: string; task?: { assignedTo: string; status: string } } | undefined;
+        if (data?.type === 'task' && data.task) {
+          const target = data.task.status === 'COMPLETED' ? 'done' : data.task.assignedTo;
+          if (target) onMove?.(String(active.id), target);
         }
       }
     },

@@ -36,6 +36,8 @@ export function apiTaskToTask(api: ApiTask): Task {
     waitingReason: api.waitingReason ?? api.metadata?.waitingReason,
     failureReason: (api as { failureReason?: Task['failureReason'] }).failureReason ?? (api.metadata as { failureReason?: Task['failureReason'] } | undefined)?.failureReason,
     evaluationVerdict: (api.metadata as { evaluationVerdict?: Task['evaluationVerdict'] } | undefined)?.evaluationVerdict,
+    reviewCandidate: api.metadata?.reviewCandidate,
+    reviewId: api.metadata?.reviewId,
     depth: api.depth,
     subtaskIds: Array.isArray(api.subtaskIds) ? api.subtaskIds : [],
     runtimeConfig: {
@@ -89,6 +91,9 @@ export function metadataToTask(meta: WsTaskMetadata): Task {
     waitingReason: meta.waitingReason as Task['waitingReason'],
     failureReason: meta.failureReason as Task['failureReason'],
     evaluationVerdict: meta.evaluationVerdict as Task['evaluationVerdict'],
+    reviewId: typeof meta.reviewId === 'string' ? meta.reviewId : undefined,
+    reviewCandidate: isRecord(meta.reviewCandidate) && Object.values(meta.reviewCandidate).every((sha) => typeof sha === 'string')
+      ? meta.reviewCandidate as Record<string, string> : undefined,
     depth: numberValue(meta.depth),
     subtaskIds,
     runtimeConfig: {
