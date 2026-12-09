@@ -1,8 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { useKanbanStore } from '@/stores/kanbanStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -10,9 +23,16 @@ import { useSettingsStore } from '@/stores/settingsStore';
 interface CreateTaskDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  returnFocus?: React.RefObject<HTMLButtonElement | null>;
+  initialProjectId?: string;
 }
 
-export function CreateTaskDialog({ open, onOpenChange }: CreateTaskDialogProps) {
+export function CreateTaskDialog({
+  open,
+  onOpenChange,
+  returnFocus,
+  initialProjectId,
+}: CreateTaskDialogProps) {
   const [message, setMessage] = useState('');
   const [model, setModel] = useState('balanced');
   const [effort, setEffort] = useState('medium');
@@ -20,33 +40,37 @@ export function CreateTaskDialog({ open, onOpenChange }: CreateTaskDialogProps) 
   const [agent, setAgent] = useState(() => useSettingsStore.getState().agentDefault);
   const [projectIds, setProjectIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const { createTask } = useKanbanStore();
   const { projects, fetchProjects } = useProjectsStore();
 
   useEffect(() => {
     if (open) {
+      setProjectIds(initialProjectId ? [initialProjectId] : []);
       void fetchProjects();
       // Re-seed no agent default a cada abertura (o usuário ainda pode trocar).
       setAgent(useSettingsStore.getState().agentDefault);
     }
-  }, [open, fetchProjects]);
+  }, [open, fetchProjects, initialProjectId]);
 
   const handleCreate = async (execute: boolean) => {
     const text = message.trim();
     if (!text || submitting) return;
     const selectedProjectIds = projectIds;
     setSubmitting(true);
-    // Optimistic: close immediately; the store already shows the card.
-    onOpenChange(false);
-    setMessage('');
-    setProjectIds([]);
+    setSubmitError(null);
     try {
-      await createTask({ message: text, runtimeConfig: { model, effort, agent }, projectIds: selectedProjectIds, execute });
-    } catch {
-      // Rollback + error are surfaced by the store; reopen so the user can retry.
-      setMessage(text);
-      setProjectIds(selectedProjectIds);
-      onOpenChange(true);
+      await createTask({
+        message: text,
+        runtimeConfig: { model, effort, agent },
+        projectIds: selectedProjectIds,
+        execute,
+      });
+      onOpenChange(false);
+      setMessage('');
+      setProjectIds([]);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : String(error));
     } finally {
       setSubmitting(false);
     }
@@ -62,10 +86,20 @@ export function CreateTaskDialog({ open, onOpenChange }: CreateTaskDialogProps) 
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent
+        className="sm:max-w-xl"
+        onCloseAutoFocus={(event) => {
+          if (returnFocus?.current) {
+            event.preventDefault();
+            returnFocus.current.focus();
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Nova Tarefa</DialogTitle>
-          <DialogDescription>Descreva o que precisa ser feito. Um título é gerado automaticamente.</DialogDescription>
+          <DialogDescription>
+            Descreva o que precisa ser feito. Um título é gerado automaticamente.
+          </DialogDescription>
         </DialogHeader>
         <div className="grid gap-3 md:grid-cols-2">
           <div className="md:col-span-2">
@@ -139,10 +173,25 @@ export function CreateTaskDialog({ open, onOpenChange }: CreateTaskDialogProps) 
             </div>
           ) : null}
         </div>
+        {submitError && (
+          <p role="alert" className="text-sm text-destructive">
+            {submitError}
+          </p>
+        )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>Cancelar</Button>
-          <Button variant="secondary" onClick={() => handleCreate(false)} disabled={!message.trim() || submitting}>Criar</Button>
-          <Button onClick={() => handleCreate(true)} disabled={!message.trim() || submitting}>Criar e executar</Button>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => handleCreate(false)}
+            disabled={!message.trim() || submitting}
+          >
+            Criar
+          </Button>
+          <Button onClick={() => handleCreate(true)} disabled={!message.trim() || submitting}>
+            Criar e executar
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

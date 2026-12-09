@@ -1,8 +1,8 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Navbar } from '@/components/layout/Navbar';
-import { AnimatedGradientBackground } from '@/components/background/AnimatedGradientBackground';
+import { useSettingsStore } from '@/stores/settingsStore';
 import { useKanbanStore } from '@/stores/kanbanStore';
 import { useAuthStore } from '@/stores/authStore';
 import { createWsClient } from '@/api/ws-client';
@@ -10,11 +10,15 @@ import { metadataToTask } from '@/api/adapter';
 
 export function App() {
   const { fetchTasks, fetchAgents, setTasks } = useKanbanStore();
-  const checkSession = useAuthStore(s => s.checkSession);
+  const [navigationExpanded, setNavigationExpanded] = useState(false);
+  const theme = useSettingsStore((s) => s.appearance.theme);
+  const fetchSettings = useSettingsStore((s) => s.fetchSettings);
+  const checkSession = useAuthStore((s) => s.checkSession);
 
   useEffect(() => {
     // Restore auth session from stored token
     checkSession();
+    fetchSettings();
 
     // Fetch initial data
     fetchTasks();
@@ -25,9 +29,7 @@ export function App() {
 
     ws.onState((stateTasks) => {
       if (Array.isArray(stateTasks)) {
-        const tasks = (stateTasks as Array<Record<string, unknown>>).map((t) =>
-          metadataToTask(t),
-        );
+        const tasks = (stateTasks as Array<Record<string, unknown>>).map((t) => metadataToTask(t));
         setTasks(tasks);
       }
     });
@@ -40,7 +42,9 @@ export function App() {
       if (!event) return;
       console.debug('[board] apply', event.type, 'task=' + (event.taskId ?? '-'));
       if (event.type === 'TASK_ARCHIVED') {
-        const ids = (event.payload?.archivedTaskIds as string[] | undefined) ?? (event.taskId ? [event.taskId] : []);
+        const ids =
+          (event.payload?.archivedTaskIds as string[] | undefined) ??
+          (event.taskId ? [event.taskId] : []);
         ids.forEach((id) => useKanbanStore.getState().removeTask(id));
         return;
       }
@@ -51,14 +55,28 @@ export function App() {
     });
 
     return () => ws.close();
-  }, [fetchTasks, fetchAgents, setTasks]);
+  }, [fetchTasks, fetchAgents, setTasks, fetchSettings]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      const dark =
+        theme.toLowerCase() === 'dark' || (theme.toLowerCase() === 'system' && media.matches);
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    };
+    apply();
+    media.addEventListener('change', apply);
+    return () => media.removeEventListener('change', apply);
+  }, [theme]);
 
   return (
     <TooltipProvider>
-      <div className="min-h-screen bg-transparent text-foreground antialiased">
-        <AnimatedGradientBackground />
-        <Navbar />
-        <Outlet />
+      <div className="min-h-screen bg-background text-foreground antialiased">
+        <Navbar expanded={navigationExpanded} onExpandedChange={setNavigationExpanded} />
+        <div className={navigationExpanded ? 'pt-14 sm:pl-56' : 'pt-14 sm:pl-16'}>
+          <Outlet />
+        </div>
       </div>
     </TooltipProvider>
   );
