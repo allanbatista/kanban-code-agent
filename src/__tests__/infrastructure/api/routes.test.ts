@@ -49,6 +49,7 @@ describe('API route integration (F8.T1/T2)', () => {
   });
   afterEach(async () => {
     await server.close();
+    orc.shutdown();
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
   });
 
@@ -307,6 +308,8 @@ describe('API route integration (F8.T1/T2)', () => {
     });
     expect(preserve.statusCode).toBe(200);
 
+    await server.close();
+    orc.shutdown();
     // Restart: novo server no mesmo dataDir enxerga o estado persistido.
     const sandbox2 = new PathSandbox(dir);
     const orc2 = new Orquestrator({
@@ -323,6 +326,7 @@ describe('API route integration (F8.T1/T2)', () => {
     expect(reread.agent).toBe('codex');
     expect(reread.providers[0].apiKey).toContain('*');
     await server2.close();
+    orc2.shutdown();
   });
 });
 

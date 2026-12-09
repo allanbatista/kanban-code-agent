@@ -816,6 +816,7 @@ describe('Orquestrator', () => {
       const task = orc1.createRootTask('Survive crash', 'agent-tester');
       orc1.persist();
 
+      orc1.shutdown();
       // Recreate with same directory
       const deps2 = createDeps(dir, createPiClient([]));
       const orc2 = new Orquestrator(deps2);
@@ -838,6 +839,7 @@ describe('Orquestrator', () => {
         devcontainerPath: '.devcontainer/devcontainer.json',
       });
       const task = orc1.createRootTask('Linked', 'agent-tester', undefined, [], undefined, [project.slug]);
+      orc1.shutdown();
       rmSync(join(dir, '.swarm/state.snapshot.json'), { force: true });
       rmSync(join(dir, '.swarm/projects'), { recursive: true, force: true });
 
@@ -866,6 +868,7 @@ describe('Orquestrator', () => {
         expect([TASK_STATUS.PENDING, TASK_STATUS.QUEUED, TASK_STATUS.RUNNING]).toContain(savedTask?.status);
       }
 
+      orc1.shutdown();
       // Create a new orquestrator from the same state
       const deps2 = createDeps(dir, createPiClient([]));
       const orc2 = new Orquestrator(deps2);
@@ -896,6 +899,7 @@ describe('Orquestrator', () => {
       expect(completedEvt?.processedByTaskIds).toContain(parent.taskId);
       orc.persist();
 
+      orc.shutdown();
       // Restart: events.jsonl stores processedByTaskIds:[], so it must be rebuilt.
       const orc2 = new Orquestrator(createDeps(dir, createPiClient([])), { stopWhenWaiting: true });
       const recoveredEvt = getEvents(orc2).find(
@@ -918,6 +922,7 @@ describe('Orquestrator', () => {
       const events = getEvents(orc);
       expect(events.length).toBeGreaterThan(0);
 
+      orc.shutdown();
       // Reload to verify persistence
       const deps2 = createDeps(dir, createPiClient([]));
       const orc2 = new Orquestrator(deps2);
@@ -934,6 +939,7 @@ describe('Orquestrator', () => {
       task.status = TASK_STATUS.COMPLETED;
       orc.persistTask(task);
 
+      orc.shutdown();
       // Reload
       const deps2 = createDeps(dir, createPiClient([]));
       const orc2 = new Orquestrator(deps2);
@@ -1585,6 +1591,7 @@ describe('Orquestrator user lifecycle', () => {
     expect(task.status).toBe(TASK_STATUS.CANCELLED);
     expect(findEvent(getEvents(orc), SWARM_EVENT_TYPE.TASK_CANCELLED, task.taskId)).toBeDefined();
 
+    orc.shutdown();
     const reloaded = new Orquestrator(managerDeps(createPiClient([])), { stopWhenWaiting: true });
     expect(reloaded.tasks.get(task.taskId)?.status).toBe(TASK_STATUS.CANCELLED);
   });

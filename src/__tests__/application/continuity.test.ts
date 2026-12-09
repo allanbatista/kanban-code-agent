@@ -85,6 +85,7 @@ describe('Continuity: rehydration preserves scope-spec and progress', () => {
 
     const taskId = task.taskId;
 
+    orc1.shutdown();
     // Second orquestrator: rehydrate from same directory
     const orc2 = createOrquestrator([completedDecision()]);
     const restoredTask = orc2.tasks.get(taskId);

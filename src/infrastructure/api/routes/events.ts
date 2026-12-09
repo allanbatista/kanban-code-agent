@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ServerResponse } from 'node:http';
 import type { FastifyInstance } from 'fastify';
 import type { Orquestrator } from '../../../application/orquestrator.js';
 import type { SwarmEvent } from '../../../domain/events.js';
@@ -14,6 +15,17 @@ export function registerEventRoutes(
   fastify: FastifyInstance,
   orquestrator: Orquestrator,
 ): void {
+  const streams = new Set<ServerResponse>();
+  const waitForClose = (response: ServerResponse) => new Promise<void>((resolve) => {
+    streams.add(response);
+    response.once('close', () => {
+      streams.delete(response);
+      resolve();
+    });
+  });
+  fastify.addHook('preClose', async () => {
+    for (const stream of streams) stream.end();
+  });
   // GET /api/events — SSE stream of all swarm events
   fastify.get('/api/events', async (request, reply) => {
     reply.raw.writeHead(200, {
@@ -66,8 +78,7 @@ export function registerEventRoutes(
       clearInterval(keepAlive);
     });
 
-    // Never resolve — SSE is long-lived
-    await new Promise<void>(() => {});
+    await waitForClose(reply.raw);
   });
 
   // GET /api/events/:taskId — SSE stream filtered by task
@@ -131,6 +142,6 @@ export function registerEventRoutes(
       clearInterval(keepAlive);
     });
 
-    await new Promise<void>(() => {});
+    await waitForClose(reply.raw);
   });
 }
