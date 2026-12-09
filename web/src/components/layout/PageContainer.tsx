@@ -6,9 +6,5 @@ interface PageContainerProps {
 }
 
 export function PageContainer({ children, className }: PageContainerProps) {
-  return (
-    <main className={cn('pt-14 min-h-screen', className)}>
-      {children}
-    </main>
-  );
+  return <main className={cn('min-h-[calc(100vh-3.5rem)]', className)}>{children}</main>;
 }

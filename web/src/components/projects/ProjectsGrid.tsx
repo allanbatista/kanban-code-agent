@@ -12,9 +12,11 @@ export function ProjectsGrid() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
 
-  useEffect(() => { fetchProjects(); }, [fetchProjects]);
+  useEffect(() => {
+    fetchProjects();
+  }, [fetchProjects]);
 
-  const editingProject = editingId ? getProjectById(editingId) ?? null : null;
+  const editingProject = editingId ? (getProjectById(editingId) ?? null) : null;
 
   const handleEdit = (id: string) => {
     setEditingId(id);
@@ -33,13 +35,23 @@ export function ProjectsGrid() {
 
   return (
     <div className="p-6">
-      <div className="mb-6 flex items-center justify-between rounded-2xl border border-border/60 bg-card/40 px-4 py-4 shadow-sm backdrop-blur-sm">
+      <div className="mb-6 flex items-center justify-between border-b border-border px-0 py-4">
         <div>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-muted-foreground/75">Workspace</p>
+          <p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-muted-foreground/75">
+            Workspace
+          </p>
           <h1 className="mt-1 text-xl font-semibold">Projects</h1>
-          <p className="text-sm text-muted-foreground/75">Organize projetos e navegue por cada fluxo.</p>
+          <p className="text-sm text-muted-foreground/75">
+            Organize projetos e navegue por cada fluxo.
+          </p>
         </div>
-        <Button onClick={() => { setEditingId(null); setDialogOpen(true); }} className="gap-1.5 shadow-lg shadow-primary/10">
+        <Button
+          onClick={() => {
+            setEditingId(null);
+            setDialogOpen(true);
+          }}
+          className="gap-1.5 "
+        >
           <Plus className="h-4 w-4" /> Novo Projeto
         </Button>
       </div>
@@ -50,14 +62,19 @@ export function ProjectsGrid() {
           title="Nenhum projeto"
           description="Crie seu primeiro projeto para começar."
           action={
-            <Button onClick={() => { setEditingId(null); setDialogOpen(true); }}>
+            <Button
+              onClick={() => {
+                setEditingId(null);
+                setDialogOpen(true);
+              }}
+            >
               <Plus className="h-4 w-4 mr-1" /> Novo Projeto
             </Button>
           }
         />
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {projects.map(project => (
+          {projects.map((project) => (
             <ProjectCard
               key={project.id}
               project={project}
@@ -72,7 +89,9 @@ export function ProjectsGrid() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         editProject={editingProject}
-        onClose={() => { setEditingId(null); }}
+        onClose={() => {
+          setEditingId(null);
+        }}
       />
     </div>
   );

@@ -15,8 +15,16 @@ interface TaskCardProps {
 }
 
 export const TREE_COLORS = [
-  '#7c7cff', '#f472b6', '#34d399', '#fbbf24', '#60a5fa',
-  '#fb923c', '#a78bfa', '#2dd4bf', '#f87171', '#94a3b8',
+  '#7c7cff',
+  '#f472b6',
+  '#34d399',
+  '#fbbf24',
+  '#60a5fa',
+  '#fb923c',
+  '#a78bfa',
+  '#2dd4bf',
+  '#f87171',
+  '#94a3b8',
 ];
 
 export function hashId(id: string): number {
@@ -74,7 +82,10 @@ export function TaskCard({ task }: TaskCardProps) {
   };
 
   const createdAt = task.metrics.startedAt
-    ? new Date(task.metrics.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? new Date(task.metrics.startedAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      })
     : null;
 
   const shortId = (id: string) => `#${id.slice(0, 8)}`;
@@ -84,8 +95,8 @@ export function TaskCard({ task }: TaskCardProps) {
       <Card
         className={cn(
           'cursor-pointer border-l-[6px] p-[10px] transition-all duration-200 bg-transparent',
-          'group-hover:bg-black/20 group-hover:scale-[1.025] group-hover:shadow-lg group-hover:shadow-black/30',
-          isDragging && 'opacity-50 shadow-2xl ring-2 ring-primary/50'
+          'group-hover:bg-muted',
+          isDragging && 'opacity-50 shadow-2xl ring-2 ring-primary/50',
         )}
         style={{ borderLeftColor: treeColor } as React.CSSProperties}
         onClick={handleClick}
@@ -93,12 +104,16 @@ export function TaskCard({ task }: TaskCardProps) {
         {/* Meta: ID + data + duração + workflow */}
         <div className="mb-1 flex items-center justify-between">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="font-mono text-[10px] text-muted-foreground/60 group-hover:text-white/90 shrink-0">{shortId(task.id)}</span>
+            <span className="font-mono text-[10px] text-muted-foreground/60 group-hover:text-foreground shrink-0">
+              {shortId(task.id)}
+            </span>
             {createdAt && (
-              <span className="text-[10px] text-muted-foreground/50 group-hover:text-white/80 shrink-0">{createdAt}</span>
+              <span className="text-[10px] text-muted-foreground/50 group-hover:text-foreground shrink-0">
+                {createdAt}
+              </span>
             )}
             {task.metrics.durationMs > 0 && (
-              <span className="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground/50 group-hover:text-white/80 shrink-0">
+              <span className="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground/50 group-hover:text-foreground shrink-0">
                 <span>·</span>
                 <Clock className="h-2.5 w-2.5" />
                 {formatDuration(task.metrics.durationMs)}
@@ -107,7 +122,7 @@ export function TaskCard({ task }: TaskCardProps) {
           </div>
           <button
             onClick={handleDagClick}
-            className="text-muted-foreground/40 transition-colors hover:text-foreground group-hover:text-white shrink-0"
+            className="text-muted-foreground/40 transition-colors hover:text-foreground group-hover:text-foreground shrink-0"
             title="Visualizar workflow"
           >
             <GitBranch className="h-3 w-3" />
@@ -115,7 +130,9 @@ export function TaskCard({ task }: TaskCardProps) {
         </div>
 
         {/* Título */}
-        <p className="mb-2 line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-tight group-hover:text-white">{task.title}</p>
+        <p className="mb-2 line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-tight group-hover:text-foreground">
+          {task.title}
+        </p>
 
         <ReviewRevisions task={task} />
 
