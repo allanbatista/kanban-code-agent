@@ -14,6 +14,7 @@ export interface SnapshotData {
   tasks: SerializedTask[];
   rootTaskIds: string[];
   nextSeq: number;
+  eventCount?: number;
   version: number;
   timestamp: string;
   projects?: ProjectData[];
@@ -46,6 +47,7 @@ export class SnapshotStore {
     rootTaskIds: string[],
     nextSeq: number,
     projects: Iterable<ProjectData> = [],
+    eventCount?: number,
   ): void {
     const serializedTasks: SerializedTask[] = [];
     for (const task of tasks.values()) {
@@ -56,6 +58,7 @@ export class SnapshotStore {
       tasks: serializedTasks,
       rootTaskIds,
       nextSeq,
+      eventCount,
       projects: [...projects],
       version: CURRENT_VERSION,
       timestamp: new Date().toISOString(),

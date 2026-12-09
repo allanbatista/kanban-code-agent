@@ -112,9 +112,7 @@ export function registerAuthRoutes(
       // Create JWT session
       const jwt = oauthService.createSession(user);
 
-      // Redirect to frontend with JWT in query param
-      // Token goes in URL fragment; the frontend should extract and store it, then clean the URL
-      return reply.redirect(`/?token=${jwt}`, 302);
+      return reply.redirect(`/login/callback#token=${jwt}`, 302);
     } catch (err) {
       // Log without exposing tokens/codes
       request.log.error({ provider, errMsg: (err as Error).message }, 'OAuth callback failed');

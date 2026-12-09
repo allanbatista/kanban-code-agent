@@ -43,7 +43,12 @@ export interface TaskChatMessage {
 }
 
 // --- Task Options ---
+export type ReviewCandidate = Record<string, string>;
+
 export interface TaskOptions {
+  evaluationCandidate?: ReviewCandidate;
+  evaluationReviewId?: string;
+  mergeResolution?: { slug: string; intoSha: string; sourceSha: string };
   taskId: string;
   title: string;
   assignedTo: string;
@@ -85,6 +90,8 @@ export interface SerializedTask {
   delegationGuardCount?: number;
   metrics?: TaskMetrics;
   evaluationVerdict?: EvaluationVerdict;
+  reviewCandidate?: ReviewCandidate;
+  reviewId?: string;
 }
 
 // --- Agent Output Message ---
@@ -131,6 +138,8 @@ export interface TaskMetadata {
   waitingReason?: TaskWaitingReason;
   failureReason?: FailureReason;
   evaluationVerdict?: EvaluationVerdict;
+  reviewCandidate?: ReviewCandidate;
+  reviewId?: string;
   depth: number;
   maxDepth: number;
   canCreateSubtasks: boolean;
@@ -185,6 +194,8 @@ export class Task {
   metrics: TaskMetrics = this.createEmptyMetrics();
   /** Latest independent-evaluation verdict (set when this is a QA/Code Reviewer subtask). */
   evaluationVerdict?: EvaluationVerdict;
+  reviewCandidate?: ReviewCandidate;
+  reviewId?: string;
 
   constructor(options: TaskOptions, seedInitialMessage = true, attachments: AttachmentRef[] = []) {
     this.options = { ...options, projectIds: normalizeProjectIds(options.projectIds) };
@@ -256,6 +267,8 @@ export class Task {
       delegationGuardCount: this.delegationGuardCount,
       metrics: this.metrics,
       evaluationVerdict: this.evaluationVerdict,
+      reviewCandidate: this.reviewCandidate,
+      reviewId: this.reviewId,
     };
   }
 
@@ -275,6 +288,8 @@ export class Task {
     task.delegationGuardCount = serialized.delegationGuardCount ?? 0;
     task.metrics = serialized.metrics ?? task.createEmptyMetrics();
     task.evaluationVerdict = serialized.evaluationVerdict;
+    task.reviewCandidate = serialized.reviewCandidate;
+    task.reviewId = serialized.reviewId;
     return task;
   }
 

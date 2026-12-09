@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
+import type { DndContextProps, DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { KanbanBoard } from '../KanbanBoard';
 import { useKanbanStore } from '@/stores/kanbanStore';
 import { MOCK_TASKS } from '@/mocks/mockTasks';
@@ -11,18 +12,14 @@ vi.mock('react-router-dom', () => ({
   useNavigate: vi.fn(),
 }));
 
-// Mock hooks
-vi.mock('@/hooks/useDragAndDrop', () => ({
-  useDragAndDrop: vi.fn(() => ({
-    activeId: null,
-    handleDragStart: vi.fn(),
-    handleDragEnd: vi.fn(),
-  })),
-}));
+const drag = vi.hoisted(() => ({} as Pick<DndContextProps, 'onDragStart' | 'onDragEnd'>));
 
 // Mock dnd-kit
 vi.mock('@dnd-kit/core', () => ({
-  DndContext: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  DndContext: ({ children, onDragStart, onDragEnd }: DndContextProps) => {
+    Object.assign(drag, { onDragStart, onDragEnd });
+    return <>{children}</>;
+  },
   DragOverlay: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   PointerSensor: vi.fn(),
   useSensor: vi.fn(() => ({})),
@@ -35,7 +32,7 @@ vi.mock('@dnd-kit/core', () => ({
 // Mock dnd-kit sortable
 vi.mock('@dnd-kit/sortable', () => ({
   useSortable: vi.fn(() => ({
-    attributes: {},
+    attributes: { role: 'button' },
     listeners: {},
     setNodeRef: vi.fn(),
     transform: null,
@@ -85,4 +82,46 @@ describe('KanbanBoard (T05)', () => {
     const { container } = render(<KanbanBoard />);
     expect(container.textContent).toContain('Implementar login');
   });
+  it('inclui o projeto e o SHA no nome acessível do cartão em revisão', () => {
+    const task = { ...MOCK_TASKS[0]!, status: 'REVIEW' as const, reviewCandidate: { app: 'a'.repeat(40) } };
+    useKanbanStore.setState({ tasks: [task] });
+    render(<KanbanBoard />);
+    expect(screen.getByRole('button', { name: /app a{8}\s*a{32}/ })).toBeDefined();
+  });
+
+  it.each(['drop-done', 'finished-card'])('envia o candidato visto ao iniciar o arraste para %s', (destination) => {
+    const first = { app: 'a'.repeat(40) };
+    const task = { ...MOCK_TASKS[0]!, status: 'REVIEW' as const, reviewCandidate: first, reviewId: '1'.repeat(64) };
+    const finished = { ...task, id: 'finished-card', status: 'COMPLETED' as const };
+    const complete = vi.fn().mockResolvedValue(undefined);
+    useKanbanStore.setState({ tasks: [task, finished], completeTask: complete });
+    render(<KanbanBoard />);
+    const active = { id: task.id };
+    act(() => drag.onDragStart!({ active } as DragStartEvent));
+    act(() => useKanbanStore.setState({
+      tasks: [{ ...task, reviewCandidate: { app: 'b'.repeat(40) }, reviewId: '2'.repeat(64) }, finished],
+    }));
+    const over = { id: destination, data: { current: destination === finished.id ? { type: 'task', task: finished } : undefined } };
+    act(() => drag.onDragEnd!({ active, over } as DragEndEvent));
+    expect(complete).toHaveBeenCalledWith(task.id, first, task.reviewId);
+  });
+
+  it('mantém o cartão em revisão e atualiza os dados quando a conclusão por arraste é recusada', async () => {
+    const task = { ...MOCK_TASKS[0]!, status: 'REVIEW' as const, reviewCandidate: { app: 'a'.repeat(40) } };
+    const refresh = vi.fn();
+    useKanbanStore.setState({
+      tasks: [task],
+      fetchTasks: refresh,
+      completeTask: vi.fn().mockRejectedValue(new Error('A revisão enviada difere da atual.')),
+    });
+    render(<KanbanBoard />);
+    refresh.mockClear();
+    const active = { id: task.id };
+    act(() => drag.onDragStart!({ active } as DragStartEvent));
+    await act(async () => drag.onDragEnd!({ active, over: { id: 'drop-done' } } as DragEndEvent));
+    expect(screen.getByRole('alert').textContent).toContain('difere da atual');
+    expect(refresh).toHaveBeenCalled();
+    expect(useKanbanStore.getState().tasks[0]?.status).toBe('REVIEW');
+  });
+
 });

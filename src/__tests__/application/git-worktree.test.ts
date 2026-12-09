@@ -116,10 +116,10 @@ describe('project git worktree', () => {
       `kca/${task.taskId}/task_3`,
     ]);
 
-    orc.completeTaskByUser(task.taskId);
+    orc.completeTaskByUser(task.taskId, task.reviewCandidate);
     expect(task.status).toBe(TASK_STATUS.COMPLETED);
-    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'main:task_2.txt'])).toBe('task_2');
-    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'main:task_3.txt'])).toBe('task_3');
+    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'refs/remotes/origin/main:task_2.txt'])).toBe('task_2');
+    expect(git(dir, [`--git-dir=${mirror}`, 'show', 'refs/remotes/origin/main:task_3.txt'])).toBe('task_3');
     // Regressão do bug "push sem caller": o merge precisa chegar ao remote real, não só ao mirror.
     expect(git(origin, ['show', 'main:task_2.txt'])).toBe('task_2');
     expect(git(origin, ['show', 'main:task_3.txt'])).toBe('task_3');
@@ -238,7 +238,8 @@ describe('project git worktree', () => {
     git(origin, ['commit', '-m', 'base']);
 
     const runner: AgentRunner = {
-      async run(): Promise<AgentRunResult> {
+      async run(config): Promise<AgentRunResult> {
+        if (existsSync(join(config.cwd, 'app', '.git'))) writeFileSync(join(config.cwd, 'app', 'feature'), 'nova revisão');
         return {
           output: completedDecision('done'),
           stats: { tokens: { input: 1, output: 1, total: 2 }, cost: 0 },
@@ -254,11 +255,10 @@ describe('project git worktree', () => {
     const task = orc.createRootTask('Pequena mudança', 'Manager', undefined, [], undefined, [project.slug]);
 
     await vi.waitFor(() => expect(task.status).toBe(TASK_STATUS.REVIEW));
-    // Quebra o remote real do mirror: o merge local ainda vai, mas o push falha.
-    const mirror = join(dir, '.swarm', 'projects', 'app', 'repo.git');
-    git(dir, [`--git-dir=${mirror}`, 'remote', 'set-url', 'origin', join(dir, 'nao-existe.git')]);
+    git(origin, ['config', 'receive.denyCurrentBranch', 'updateInstead']);
+    writeFileSync(join(origin, '.git', 'hooks', 'pre-receive'), '#!/bin/sh\necho "push recusado no origin" >&2\nexit 1\n', { mode: 0o700 });
 
-    expect(() => orc!.completeTaskByUser(task.taskId)).toThrow();
+    expect(() => orc!.completeTaskByUser(task.taskId, task.reviewCandidate)).toThrow(/push recusado no origin/);
     // Falha de push não pode passar silenciosa e não pode concluir a task.
     expect(task.status).toBe(TASK_STATUS.REVIEW);
     const blocked = getEvents(orc).find((event) =>

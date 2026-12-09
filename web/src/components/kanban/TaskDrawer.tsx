@@ -3,11 +3,12 @@ import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import { MessageSquare, GitBranch, History, Table, Pencil, Check, X, ArrowUpLeft } from 'lucide-react';
 import { HexColorPicker } from 'react-colorful';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { StatusBadge } from './StatusBadge';
+import { ReviewRevisions } from './ReviewRevisions';
 import { TaskChatPanel } from './TaskChatPanel';
 import { TaskHistoryPanel } from './TaskHistoryPanel';
 import { TaskSummaryPanel } from './TaskSummaryPanel';
@@ -30,7 +31,7 @@ const TABS = [
 
 export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { tasks, getTaskById, setTasks, familyColors, setFamilyColor, getTaskRootId, approveTask, rejectTask } = useKanbanStore();
+  const { tasks, getTaskById, setTasks, fetchTasks, familyColors, setFamilyColor, getTaskRootId, approveTask, rejectTask } = useKanbanStore();
   const task = getTaskById(taskId);
 
   const rootId = task ? getTaskRootId(task.id) : taskId;
@@ -41,6 +42,7 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [customColor, setCustomColor] = useState(currentColor);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const colorBtnRef = useRef<HTMLButtonElement>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
   const [pickerPos, setPickerPos] = useState({ top: 0, left: 0 });
@@ -108,7 +110,11 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
     if (!task) return;
     setReviewBusy(true);
     try {
-      await approveTask(task.id);
+      setReviewError(null);
+      await approveTask(task.id, task.reviewCandidate, task.reviewId);
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : String(error));
+      await fetchTasks();
     } finally {
       setReviewBusy(false);
     }
@@ -129,9 +135,9 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
   if (!task) {
     return (
       <Dialog open onOpenChange={() => onClose()}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-medium">Task não encontrada</h2>
+            <DialogTitle className="text-sm font-medium">Task não encontrada</DialogTitle>
           </div>
         </DialogContent>
       </Dialog>
@@ -140,14 +146,18 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
 
   return (
     <Dialog open onOpenChange={() => onClose()}>
-      <DialogContent className="flex h-[90vh] max-h-[1080px] min-h-0 w-[90vw] max-w-[1920px] flex-col gap-0 overflow-hidden p-0 sm:rounded-xl">
+      <DialogContent
+        aria-describedby={undefined}
+        className="flex h-[90dvh] max-h-[1080px] min-h-0 w-[95vw] max-w-[1920px] flex-col gap-0 overflow-hidden p-0 sm:w-[90vw] sm:rounded-xl"
+        closeButtonClassName="right-2 top-2 grid size-8 place-items-center"
+      >
         <Tabs
           defaultValue={defaultTab}
           onValueChange={handleTabChange}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           {/* Header: título editável + abas */}
-          <div className="flex shrink-0 items-center gap-3 border-b border-border/50 bg-background/30 backdrop-blur-sm px-5 py-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/50 bg-background/30 px-3 py-2 backdrop-blur-sm sm:flex-nowrap sm:px-5 sm:pr-12">
             {task.parentId && (
               <Button
                 size="sm"
@@ -160,9 +170,10 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
                 Task pai
               </Button>
             )}
-            <div className="min-w-0 flex-1">
+            <div className="min-h-8 min-w-0 flex-1 content-center pr-8 sm:min-h-0 sm:pr-0">
               {editing ? (
                 <div className="flex items-center gap-1.5">
+                  <DialogTitle className="sr-only">{task.title}</DialogTitle>
                   <Input
                     value={editTitle}
                     onChange={e => setEditTitle(e.target.value)}
@@ -182,7 +193,7 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5">
-                  <h2 className="truncate text-sm font-semibold">{task.title}</h2>
+                  <DialogTitle className="line-clamp-2 break-words text-sm font-semibold sm:block sm:truncate">{task.title}</DialogTitle>
                   <button
                     onClick={startEditing}
                     className="shrink-0 rounded p-0.5 text-muted-foreground/40 hover:text-muted-foreground hover:bg-muted/50 transition-colors"
@@ -236,9 +247,9 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
                 </div>
               )}
             </div>
-            <TabsList className="h-8 shrink-0 ml-auto p-0 mr-20">
+            <TabsList className="h-8 w-full min-w-0 p-0 sm:ml-auto sm:w-auto sm:shrink-0">
               {TABS.map(({ value, icon: Icon, label }) => (
-                <TabsTrigger key={value} value={value} className="h-7 gap-1 px-2.5 text-xs data-[state=active]:border-primary data-[state=active]:bg-primary/10">
+                <TabsTrigger key={value} value={value} className="h-7 min-w-0 gap-1 px-1 text-xs sm:px-2.5 data-[state=active]:border-primary data-[state=active]:bg-primary/10">
                   <Icon className="h-3 w-3" />
                   {label}
                 </TabsTrigger>
@@ -263,15 +274,22 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
           </div>
         </Tabs>
 
+        {task.status === 'REVIEW' && (
+          <div className="space-y-1 px-5">
+            <ReviewRevisions task={task} />
+            {reviewError && <p role="alert" className="text-sm text-destructive">{reviewError}</p>}
+          </div>
+        )}
+
         {/* Footer: agent + status + métricas */}
-        <div className="flex shrink-0 items-center gap-4 border-t border-border/50 bg-background/30 backdrop-blur-sm px-5 py-2.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/50 bg-background/30 px-3 py-2 backdrop-blur-sm sm:flex-nowrap sm:gap-4 sm:px-5 sm:py-2.5">
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">{task.assignedTo}</span>
             <StatusBadge status={task.status} waitingReason={task.waitingReason} />
           </div>
           {task.status === 'REVIEW' && (
             <div className="ml-auto flex items-center gap-2">
-              <Button size="sm" className="h-7 gap-1 px-2 text-xs" onClick={approveReview} disabled={reviewBusy}>
+              <Button size="sm" className="h-7 gap-1 px-2 text-xs text-background hover:bg-primary hover:brightness-110" onClick={approveReview} disabled={reviewBusy}>
                 <Check className="h-3.5 w-3.5" />
                 Aprovar
               </Button>
@@ -281,7 +299,7 @@ export function TaskDrawer({ taskId, defaultTab, onClose }: TaskDrawerProps) {
               </Button>
             </div>
           )}
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground/70">
+          <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground/70 sm:w-auto">
             <span>🤖 {task.runtimeConfig.agent} · {task.runtimeConfig.model} · {task.runtimeConfig.effort}</span>
             <span>📎 {task.attachments.length}</span>
             <span>📦 {task.artifacts.length}</span>

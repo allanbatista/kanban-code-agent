@@ -214,7 +214,7 @@ export class OAuthService {
       exp: now + Math.floor(JWT_TTL_MS / 1000),
     };
 
-    return this.signJwt(payload as Record<string, unknown>);
+    return this.signJwt(payload);
   }
 
   /** Verifies and decodes a JWT. Returns null if invalid/expired. */
@@ -247,7 +247,7 @@ export class OAuthService {
   }
 
   /** Signs a JWT payload and returns the complete JWT string. */
-  private signJwt(payload: Record<string, unknown>): string {
+  private signJwt(payload: JwtPayload): string {
     const header = { alg: 'HS256', typ: 'JWT' };
     const headerB64 = this.base64url(JSON.stringify(header));
     const payloadB64 = this.base64url(JSON.stringify(payload));

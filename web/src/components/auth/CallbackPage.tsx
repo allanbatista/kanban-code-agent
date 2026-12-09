@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation } from 'react-router-dom';
 import { Loading } from '@/components/ui/loading';
 import { useAuthStore } from '@/stores/authStore';
 
 export function CallbackPage() {
-  const [searchParams] = useSearchParams();
+  const { pathname, search, hash } = useLocation();
   const handleCallback = useAuthStore((s) => s.handleCallback);
   const called = useRef(false);
 
@@ -12,14 +12,15 @@ export function CallbackPage() {
     if (called.current) return;
     called.current = true;
 
-    const token = searchParams.get('token');
+    const token = new URLSearchParams(hash.slice(1)).get('token') ?? new URLSearchParams(search).get('token');
+    window.history.replaceState(window.history.state, '', pathname);
     if (!token) {
-      window.location.href = '/login?error=' + encodeURIComponent('Token de autenticação não recebido');
+      window.location.replace('/login?error=' + encodeURIComponent('Token de autenticação não recebido'));
       return;
     }
 
     handleCallback(token);
-  }, [searchParams, handleCallback]);
+  }, [pathname, search, hash, handleCallback]);
 
   return (
     <div className="flex items-center justify-center min-h-[calc(100vh-3.5rem)] px-4">

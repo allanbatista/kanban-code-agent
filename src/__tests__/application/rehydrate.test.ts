@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, unlinkSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -61,6 +61,7 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     const chatLen = task.chat.length;
     const cost = task.metrics.cost;
 
+    orc1.shutdown();
     // 2. Rehydrate from the snapshot — a fresh instance over the same data dir.
     const orc2 = new Orquestrator(deps(dir), { resetState: true });
     const t2 = orc2.tasks.get(taskId)!;
@@ -69,6 +70,7 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     expect(t2.artifacts.length).toBe(1);
     expect(t2.chat.length).toBe(chatLen);
 
+    orc2.shutdown();
     // 3. Delete the snapshot → force the events-only fold, and compare key fields.
     const snapshotFile = join(dir, '.swarm', 'state.snapshot.json');
     if (existsSync(snapshotFile)) unlinkSync(snapshotFile);
@@ -83,6 +85,56 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     expect(t3.artifacts.length).toBe(1);                      // artifacts from ARTIFACT_CREATED
     expect(t3.chat.some((m) => m.text === 'entrega final')).toBe(true); // chat from events
     expect(t3.metrics.cost).toBeCloseTo(cost, 6);             // metrics from HEARTBEAT
+    orc3.shutdown();
     expect(t3.runs.length).toBeGreaterThan(0);                // runs reconstructed
+  });
+
+  it('recupera campos e conversas uma vez e preserva o mirror da geração atual de um projeto', () => {
+    dir = mkdtempSync(join(tmpdir(), 'kca-tail-'));
+    const first = new Orquestrator(deps(dir), { stopWhenWaiting: true });
+    const root = first.createRootTask('Pedido original', 'inbox');
+    first.createProject({ name: 'Antigo', slug: 'app' });
+    const snapshotFile = join(dir, '.swarm', 'state.snapshot.json');
+    const older = readFileSync(snapshotFile);
+    first.deleteProject('app');
+    first.createProject({ name: 'Novo', slug: 'app' });
+    const mirror = join(dir, '.swarm', 'projects', 'app', 'repo.git');
+    mkdirSync(mirror);
+    writeFileSync(join(mirror, 'HEAD'), 'ref: refs/heads/atual');
+    first.updateTaskProjects(root.taskId, ['app']);
+    first.updateTaskRuntimeConfig(root.taskId, { model: 'deep', effort: 'high' });
+    first.appendUserMessage(root.taskId, 'mesma mensagem');
+    first.appendUserMessage(root.taskId, 'mesma mensagem');
+    const child = first.spawnSubtask(root, 'Engineer', 'Filha', 'instrução da filha');
+    first.shutdown();
+    writeFileSync(snapshotFile, older);
+
+    for (let restart = 0; restart < 2; restart++) {
+      const restored = new Orquestrator(deps(dir), { stopWhenWaiting: true });
+      try {
+        const task = restored.tasks.get(root.taskId)!;
+        expect(task.runtimeConfig).toMatchObject({ model: 'deep', effort: 'high' });
+        expect(task.projectIds).toEqual(['app']);
+        expect(task.subtaskIds).toEqual([child.taskId]);
+        expect(task.chat.map((message) => message.text)).toEqual(['Pedido original', 'mesma mensagem', 'mesma mensagem']);
+        expect(restored.tasks.get(child.taskId)?.chat[0].text).toBe('instrução da filha');
+        expect(restored.getProject('app')?.name).toBe('Novo');
+        expect(readFileSync(join(mirror, 'HEAD'), 'utf8')).toBe('ref: refs/heads/atual');
+      } finally {
+        restored.shutdown();
+      }
+    }
+  });
+
+  it('libera o bloqueio mesmo se a recuperação falhar sem encerrar o processo', () => {
+    dir = mkdtempSync(join(tmpdir(), 'kca-boot-'));
+    const log = join(dir, '.swarm', 'events', 'current.jsonl');
+    mkdirSync(join(dir, '.swarm', 'events'), { recursive: true });
+    writeFileSync(log, 'linha inválida no meio\n{}\n');
+    expect(() => new Orquestrator(deps(dir))).toThrow(SyntaxError);
+    writeFileSync(log, '');
+    const restarted = new Orquestrator(deps(dir));
+    restarted.shutdown();
+    expect(() => restarted.createRootTask('Encerrado', 'inbox')).toThrow('encerrado');
   });
 });

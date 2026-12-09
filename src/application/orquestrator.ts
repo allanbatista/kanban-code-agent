@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -13,6 +14,8 @@ import type {
   SerializedTask,
   AgentOutputMessage,
   TaskMetrics,
+  ReviewCandidate,
+  TaskOptions,
 } from '../domain/task.js';
 import type { TaskRun } from '../domain/run.js';
 import type { SwarmEvent } from '../domain/events.js';
@@ -33,7 +36,9 @@ import { Scheduler } from './scheduler.js';
 import { WorkerPool, RunTimeoutError } from './worker-pool.js';
 import { RunCancelledError, type CustomToolSpec } from './pi-client.js';
 import type { AgentClient } from './agent-client.js';
-import type { EventStore } from '../infrastructure/persistence/event-store.js';
+import { acquireWriter } from '../infrastructure/persistence/writer-lock.js';
+import { applyLegacyTaskEvent, applyReviewEvidence, applyTaskChange, TaskHistory } from './task-history.js';
+import { legacySnapshotCursor, type EventRecord, type EventStore } from '../infrastructure/persistence/event-store.js';
 import type { SnapshotStore } from '../infrastructure/persistence/snapshot-store.js';
 import type { TaskFileStore } from '../infrastructure/persistence/task-file-store.js';
 import type { PathSandbox } from '../infrastructure/filesystem/sandbox.js';
@@ -219,6 +224,16 @@ function readPositiveNumberEnv(key: string, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export class ReviewConflictError extends Error {}
+
+class ReviewChangedError extends ReviewConflictError {}
+
+function sameCandidate(a: ReviewCandidate | undefined, b: ReviewCandidate | undefined): boolean {
+  return a != null && b != null &&
+    Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(([slug, sha]) => Object.hasOwn(b, slug) && b[slug] === sha);
 }
 
 function uniqueStrings(values: string[]): string[] {
@@ -444,6 +459,7 @@ export class Orquestrator extends EventEmitter {
   rootTaskIds: string[] = [];
 
   private nextSeq = 1;
+  private readonly taskHistory = new TaskHistory();
   // Sequential id counters (task_1, run_1, evt_1...). Derived from persisted
   // state on load, so they survive restarts without a separate persisted field.
   private idCounters: { task: number; run: number; evt: number } = { task: 0, run: 0, evt: 0 };
@@ -456,6 +472,8 @@ export class Orquestrator extends EventEmitter {
   private pendingTriggerEvents = new Map<string, Map<string, SwarmEvent>>();
   private dirtyTaskIds = new Set<string>();
   private shuttingDown = false;
+  private releaseWriter?: () => void;
+  private writeFailure?: Error;
 
   // Human-in-the-loop deadlines: taskId → ISO timestamp at which an unanswered
   // WAITING(human) card is parked in SUSPENDED. Swept by a periodic monitor.
@@ -490,32 +508,41 @@ export class Orquestrator extends EventEmitter {
 
   constructor(deps: OrquestratorDeps, options: OrquestratorOptions = {}) {
     super();
-    this.options = options;
-    this.eventStore = deps.eventStore;
-    this.snapshotStore = deps.snapshotStore;
-    this.taskFileStore = deps.taskFileStore;
-    this.sandbox = deps.sandbox;
-    this.projectFileStore = new ProjectFileStore(deps.sandbox);
-    this.piClient = deps.piClient;
-    this.gitRepo = deps.gitRepo ?? new GitRepo({ env: gitCredentialEnvFromRuntime(deps.sandbox.getBaseDir()) });
-    this.runTimeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-    this.workerPool = new WorkerPool(this.runTimeoutMs, options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS);
-    this.workerSupervisor = deps.workerSupervisor ?? new WorkerSupervisor(this.piClient, {
-      mode: options.isolation ?? DEFAULT_ISOLATION,
-      runTimeoutMs: this.runTimeoutMs,
-      dataDir: deps.sandbox.getBaseDir(),
-    });
-    this.allowedModels = deps.models ?? ALLOWED_MODELS;
+    this.releaseWriter = acquireWriter(deps.sandbox);
+    try {
+      this.options = options;
+      this.eventStore = deps.eventStore;
+      this.snapshotStore = deps.snapshotStore;
+      this.taskFileStore = deps.taskFileStore;
+      this.sandbox = deps.sandbox;
+      this.projectFileStore = new ProjectFileStore(deps.sandbox);
+      this.piClient = deps.piClient;
+      this.gitRepo = deps.gitRepo ?? new GitRepo({ env: gitCredentialEnvFromRuntime(deps.sandbox.getBaseDir()) });
+      this.runTimeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+      this.workerPool = new WorkerPool(this.runTimeoutMs, options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS);
+      this.workerSupervisor = deps.workerSupervisor ?? new WorkerSupervisor(this.piClient, {
+        mode: options.isolation ?? DEFAULT_ISOLATION,
+        runTimeoutMs: this.runTimeoutMs,
+        dataDir: deps.sandbox.getBaseDir(),
+      });
+      this.allowedModels = deps.models ?? ALLOWED_MODELS;
 
-    for (const agent of deps.agents) {
-      this.agents.set(agent.name, agent);
-    }
+      for (const agent of deps.agents) {
+        this.agents.set(agent.name, agent);
+      }
 
-    this.loadState();
-    this.scheduler.rebuildWaitIndex(this.tasks);
+      this.loadState();
+      this.scheduler.rebuildWaitIndex(this.tasks);
 
-    if (!options.resetState && !options.stopWhenWaiting) {
-      this.scheduleReadyTasks();
+      if (!options.resetState && !options.stopWhenWaiting) {
+        this.scheduleReadyTasks();
+      }
+    } catch (error) {
+      if (this.deadlineTimer) clearInterval(this.deadlineTimer);
+      this.shuttingDown = true;
+      this.releaseWriter?.();
+      this.releaseWriter = undefined;
+      throw error;
     }
   }
 
@@ -532,6 +559,7 @@ export class Orquestrator extends EventEmitter {
   }
 
   createProject(input: CreateProjectInput): ProjectData {
+    this.assertWriter();
     const project = this.projectFileStore.createProject(input);
     this.projects.set(project.slug, project);
     this.recordEvent(SWARM_EVENT_TYPE.PROJECT_CREATED, { payload: { project } });
@@ -541,6 +569,7 @@ export class Orquestrator extends EventEmitter {
   }
 
   updateProject(slug: string, input: UpdateProjectInput): ProjectData | null {
+    this.assertWriter();
     if (!this.projects.has(slug)) return null;
     const project = this.projectFileStore.updateProject(slug, input);
     if (!project) return null;
@@ -552,6 +581,7 @@ export class Orquestrator extends EventEmitter {
   }
 
   deleteProject(slug: string): boolean {
+    this.assertWriter();
     if (!this.projects.has(slug)) return false;
     this.projects.delete(slug);
     this.projectFileStore.deleteProject(slug);
@@ -631,6 +661,7 @@ export class Orquestrator extends EventEmitter {
     message?: string,
     projectIds: string[] = [],
   ): Task {
+    this.assertWriter();
     if (agentName !== INBOX_AGENT) this.assertAgentExists(agentName);
     const taskId = this.nextId('task');
     const attachments = this.copyTaskAttachments(taskId, attachmentPaths);
@@ -664,7 +695,7 @@ export class Orquestrator extends EventEmitter {
     try {
       const title = sanitizeTitle(await this.piClient.generateTitle(message));
       // The task may have been archived/removed while the title was generated.
-      if (!this.tasks.has(task.taskId)) return;
+      if (this.shuttingDown || !this.tasks.has(task.taskId)) return;
       if (!title || task.options.title === title) return;
       task.options.title = title;
       this.markTaskDirty(task);
@@ -731,7 +762,7 @@ export class Orquestrator extends EventEmitter {
       if (id !== taskId) {
         this.recordEvent(SWARM_EVENT_TYPE.TASK_CANCELLED, {
           task: member,
-          payload: { cancelledByTaskId: taskId, allowDuplicateTerminalEvent: true },
+          payload: { cancelledByTaskId: taskId },
         });
       }
     }
@@ -746,20 +777,45 @@ export class Orquestrator extends EventEmitter {
    * User-driven completion (Revisão → Done). Only a task awaiting review can be
    * completed by the user; this is what turns REVIEW into COMPLETED.
    */
-  completeTaskByUser(taskId: string): Task {
+  completeTaskByUser(taskId: string, expectedCandidate?: ReviewCandidate, reviewId?: string): Task {
+    this.assertWriter();
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task ${taskId} não encontrada`);
+    const candidate = task.reviewCandidate;
+    // O mapa sozinho identifica o conteúdo. Se os mesmos SHAs já passaram por
+    // outra revisão ou destino, a ação precisa identificar qual deles foi visto.
+    const ambiguous = !reviewId && task.reviewId && this.events.some((event) =>
+      event.taskId === taskId && event.type === SWARM_EVENT_TYPE.TASK_REVIEW &&
+      event.payload?.reviewId !== task.reviewId && sameCandidate(event.payload?.candidate as ReviewCandidate | undefined, candidate));
+    if (ambiguous || (reviewId && reviewId !== task.reviewId) || (candidate &&
+      (expectedCandidate || Object.keys(candidate).length > 0) && !sameCandidate(candidate, expectedCandidate))) {
+      throw new ReviewConflictError('A revisão enviada difere da atual. Confira o destino do projeto e os SHAs do cartão antes de aprovar novamente.');
+    }
     if (task.status === TASK_STATUS.COMPLETED) return task;
     if (task.status !== TASK_STATUS.REVIEW) {
       throw new Error('Apenas tasks em revisão podem ser concluídas pelo usuário');
     }
     this.dequeue(taskId);
-    this.mergeIntegrationToDefault(task);
+    try {
+      this.mergeIntegrationToDefault(task);
+    } catch (error) {
+      if (error instanceof ReviewChangedError) {
+        task.reviewCandidate = undefined;
+        task.reviewId = undefined;
+        task.activeRunId = undefined;
+        task.setStatus(TASK_STATUS.PENDING, { force: true, waitingReason: undefined });
+        this.markTaskDirty(task);
+        this.recordEvent(SWARM_EVENT_TYPE.TASK_RESUMED, { task, payload: { reason: 'candidate_changed' } });
+        this.persist();
+        this.scheduleTask(taskId);
+      }
+      throw error;
+    }
     task.setStatus(TASK_STATUS.COMPLETED, { force: true, waitingReason: undefined });
     task.activeRunId = undefined;
     task.metrics.finishedAt = new Date().toISOString();
     this.markTaskDirty(task);
-    this.recordEvent(SWARM_EVENT_TYPE.TASK_COMPLETED, { task, messages: task.resultMessages });
+    this.recordEvent(SWARM_EVENT_TYPE.TASK_COMPLETED, { task, messages: task.resultMessages, payload: { candidate: task.reviewCandidate, reviewId: task.reviewId } });
     this.scheduler.rebuildWaitIndex(this.tasks);
     this.persist();
     this.emit('state:changed');
@@ -863,6 +919,7 @@ export class Orquestrator extends EventEmitter {
    * payload arrives as a Buffer decoded at the route boundary.
    */
   appendUserAttachment(taskId: string, fileName: string, data: Buffer, message?: string): AttachmentRef {
+    this.assertWriter();
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task ${taskId} não encontrada`);
     const ref = this.taskFileStore.writeAttachment(taskId, fileName, data);
@@ -918,6 +975,7 @@ export class Orquestrator extends EventEmitter {
    * audit. Returns the archived root task ids.
    */
   archiveByStatus(status: string): string[] {
+    this.assertWriter();
     const roots = [...this.tasks.values()].filter(
       (task) => !task.options.parentId && task.status === status,
     );
@@ -988,6 +1046,7 @@ export class Orquestrator extends EventEmitter {
     title: string,
     message: string,
     runtimeConfig?: RuntimeConfig,
+    assignment?: Pick<TaskOptions, 'evaluationCandidate' | 'evaluationReviewId' | 'mergeResolution'>,
   ): Task {
     this.assertAgentExists(agentName);
     if (isTerminalTaskStatus(parentTask.status)) {
@@ -1011,6 +1070,7 @@ export class Orquestrator extends EventEmitter {
         assignedTo: agentName,
         parentId: parentTask.taskId,
         projectIds: parentTask.projectIds,
+        ...assignment,
         depth: parentTask.depth + 1,
         runtimeConfig: normalizeRuntimeConfig(runtimeConfig, this.allowedModels),
       },
@@ -1039,6 +1099,7 @@ export class Orquestrator extends EventEmitter {
 
     this.dequeue(subtask.taskId);
     this.appendCreatorMessage(subtask, text);
+    subtask.evaluationVerdict = undefined;
     // Parent-driven re-validation may reopen an already-completed subtask.
     subtask.setStatus(TASK_STATUS.WAITING, { force: true, waitingReason: 'validation', failureReason: undefined });
     subtask.activeRunId = undefined;
@@ -1089,7 +1150,6 @@ export class Orquestrator extends EventEmitter {
       messages: subtask.resultMessages,
       payload: {
         acceptedByTaskId: parentTask.taskId,
-        allowDuplicateTerminalEvent: true,
       },
     });
     this.scheduler.rebuildWaitIndex(this.tasks);
@@ -1111,7 +1171,6 @@ export class Orquestrator extends EventEmitter {
       task: subtask,
       payload: {
         cancelledByTaskId: parentTask.taskId,
-        allowDuplicateTerminalEvent: true,
       },
     });
     this.scheduler.rebuildWaitIndex(this.tasks);
@@ -1232,26 +1291,31 @@ export class Orquestrator extends EventEmitter {
   }
 
   private prepareProjectWorktrees(task: Task, runId: string): void {
-    for (const projectId of task.projectIds) {
-      const project = this.projects.get(projectId);
-      if (!project?.gitUrl) continue;
-      const mirrorDir = this.sandbox.resolveSubpath('.swarm', 'projects', project.slug, 'repo.git');
-      const worktreeDir = this.taskFileStore.getTaskProjectWorkspaceDir(task.taskId, project.slug);
-      const branch = this.gitBranchForTask(task);
-      this.gitRepo.ensureMirror(project.gitUrl, mirrorDir);
-      const result = this.gitRepo.addWorktree(mirrorDir, worktreeDir, branch, project.defaultBranch);
-      if (!result.created) continue;
-      this.recordEvent(SWARM_EVENT_TYPE.WORKTREE_CREATED, {
-        task,
-        runId,
-        payload: {
-          slug: project.slug,
-          branch,
-          baseSha: result.baseSha,
-          path: this.sandbox.relativeTo(worktreeDir),
-        },
-      });
+    for (const project of this.gitProjects(task)) {
+      this.gitRepo.ensureMirror(project.gitUrl!, this.mirrorDir(project.slug));
+      this.prepareProjectWorktree(task, project, runId);
     }
+  }
+
+  private prepareProjectWorktree(task: Task, project: ProjectData, runId: string): void {
+    const mirrorDir = this.mirrorDir(project.slug);
+    const worktreeDir = this.worktreeDir(task, project.slug);
+    const branch = this.gitBranchForTask(task);
+    const resolution = task.options.mergeResolution;
+    const start = task.options.evaluationCandidate?.[project.slug] ??
+      (resolution?.slug === project.slug ? resolution.intoSha : `refs/remotes/origin/${project.defaultBranch}`);
+    const result = this.gitRepo.addWorktree(mirrorDir, worktreeDir, branch, start, this.recordedGitHead(task, project.slug));
+    if (!result.created) return;
+    if (resolution?.slug === project.slug) {
+      try {
+        this.gitRepo.merge(worktreeDir, resolution.sourceSha, true);
+      } catch (error) {
+        if (!(error instanceof GitConflictError)) throw error;
+      }
+    }
+    this.recordEvent(SWARM_EVENT_TYPE.WORKTREE_CREATED, {
+      task, runId, payload: { slug: project.slug, branch, baseSha: result.baseSha, path: this.sandbox.relativeTo(worktreeDir) },
+    });
   }
 
   /**
@@ -1281,7 +1345,8 @@ export class Orquestrator extends EventEmitter {
       const project = this.projects.get(projectId);
       if (!project?.gitUrl) continue;
       const worktreeDir = this.taskFileStore.getTaskProjectWorkspaceDir(task.taskId, project.slug);
-      if (!existsSync(worktreeDir) || !this.gitRepo.hasChanges(worktreeDir)) continue;
+      if (this.gitRepo.hasUnmergedFiles(worktreeDir)) throw new Error(`Resolva e marque os conflitos em ${project.slug} com git add`);
+      if (!this.gitRepo.hasChanges(worktreeDir) && !this.gitRepo.merging(worktreeDir)) continue;
       const sha = this.gitRepo.commitAll(worktreeDir, `kca: ${task.taskId}`);
       this.recordEvent(SWARM_EVENT_TYPE.COMMIT_CREATED, {
         task,
@@ -1295,51 +1360,84 @@ export class Orquestrator extends EventEmitter {
     }
   }
 
-  private reconcileSubtaskBranches(
-    task: Task,
-    run: TaskRun,
-    messages: AgentOutputMessage[],
-    triggerEvents: SwarmEvent[],
-  ): boolean {
-    const subtasks = this.getSubtasks(task)
-      .filter((subtask) => subtask.status === TASK_STATUS.COMPLETED)
+  private gitProjects(task: Task): ProjectData[] {
+    return task.projectIds.map((slug) => this.projects.get(slug)).filter((project): project is ProjectData => Boolean(project?.gitUrl));
+  }
+
+  private mirrorDir(slug: string): string {
+    return this.sandbox.resolveSubpath('.swarm', 'projects', slug, 'repo.git');
+  }
+
+  private worktreeDir(task: Task, slug: string): string {
+    return this.taskFileStore.getTaskProjectWorkspaceDir(task.taskId, slug);
+  }
+
+  private projectHeads(task: Task): ReviewCandidate {
+    return Object.fromEntries(this.gitProjects(task).map(({ slug }) => [slug, this.gitRepo.head(this.worktreeDir(task, slug))]));
+  }
+
+  private reviewIdFor(task: Task, candidate: ReviewCandidate): string | undefined {
+    const projects = this.gitProjects(task).sort((a, b) => a.slug.localeCompare(b.slug));
+    if (!projects.length) return undefined;
+    const destinations = projects.map(({ slug, gitUrl, defaultBranch }) => [slug, gitUrl, defaultBranch, candidate[slug]]);
+    return createHash('sha256').update(JSON.stringify([this.lastResume(task), destinations])).digest('hex');
+  }
+
+  private lastResume(task: Task): number {
+    return this.events.reduce((seq, event) =>
+      event.taskId === task.taskId && event.type === SWARM_EVENT_TYPE.TASK_RESUMED ? event.seq : seq, 0);
+  }
+
+  private implementationChildren(task: Task): Task[] {
+    return this.getSubtasks(task).filter((child) =>
+      !child.options.evaluationCandidate && !child.options.mergeResolution &&
+      !(this.evaluatorAgents().includes(child.assignedTo) && child.evaluationVerdict));
+  }
+
+  private reconcileSubtaskBranches(task: Task, run: TaskRun, messages: AgentOutputMessage[], triggerEvents: SwarmEvent[]): boolean {
+    const children = this.implementationChildren(task)
+      .filter((child) => child.status === TASK_STATUS.COMPLETED)
       .sort((a, b) => a.taskId.localeCompare(b.taskId));
-    if (subtasks.length === 0) return true;
-
-    for (const projectId of task.projectIds) {
-      const project = this.projects.get(projectId);
-      if (!project?.gitUrl) continue;
-      const integrationDir = this.taskFileStore.getTaskProjectWorkspaceDir(task.taskId, project.slug);
-      if (!existsSync(integrationDir)) continue;
-      const into = this.gitBranchForTask(task);
-      const mirrorDir = this.sandbox.resolveSubpath('.swarm', 'projects', project.slug, 'repo.git');
-
-      for (const subtask of subtasks) {
-        if (!subtask.projectIds.includes(project.slug)) continue;
-        const from = this.gitBranchForTask(subtask);
+    for (const project of this.gitProjects(task)) {
+      const mirror = this.mirrorDir(project.slug);
+      const worktree = this.worktreeDir(task, project.slug);
+      const sources: { name: string; sha: string }[] = [];
+      if (!task.parentId) {
+        const remote = `refs/remotes/origin/${project.defaultBranch}`;
+        sources.push({ name: remote, sha: this.gitRepo.revParse(mirror, remote) });
+      }
+      for (const child of children.filter((child) => child.projectIds.includes(project.slug))) {
+        // Um worktree antigo pode ter perdido a ref antes da migração do mirror.
+        this.prepareProjectWorktree(child, project, run.runId);
+        sources.push({ name: this.gitBranchForTask(child), sha: this.gitRepo.head(this.worktreeDir(child, project.slug)) });
+      }
+      for (const source of sources) {
+        const intoSha = this.gitRepo.head(worktree);
+        if (this.gitRepo.contains(mirror, intoSha, source.sha)) continue;
+        const resolver = this.getSubtasks(task).find((child) => {
+          const binding = child.options.mergeResolution;
+          return binding?.slug === project.slug && binding.intoSha === intoSha && binding.sourceSha === source.sha;
+        });
+        let mergeSha = source.sha;
+        if (resolver) {
+          if (resolver.status !== TASK_STATUS.COMPLETED) throw new Error(`Resolução de conflito ${resolver.taskId} em ${resolver.status}`);
+          mergeSha = this.gitRepo.head(this.worktreeDir(resolver, project.slug));
+          if (!this.gitRepo.contains(mirror, mergeSha, source.sha) || !this.gitRepo.contains(mirror, mergeSha, intoSha)) {
+            throw new Error(`Resolução ${resolver.taskId} não contém as duas revisões em conflito`);
+          }
+        }
         try {
-          const fromSha = this.latestCommitSha(subtask.taskId, project.slug) ?? this.gitRepo.revParse(mirrorDir, from);
-          const sha = this.gitRepo.merge(integrationDir, fromSha);
-          this.recordEvent(SWARM_EVENT_TYPE.BRANCH_MERGED, {
-            task,
-            runId: run.runId,
-            payload: { slug: project.slug, from, into, sha },
-          });
+          const sha = this.gitRepo.merge(worktree, mergeSha);
+          this.recordEvent(SWARM_EVENT_TYPE.BRANCH_MERGED, { task, runId: run.runId,
+            payload: { slug: project.slug, from: source.name, into: this.gitBranchForTask(task), sha } });
         } catch (error) {
-          if (!(error instanceof GitConflictError)) throw error;
-          const resolverAgent = this.agents.has('Engineer') ? 'Engineer' : task.assignedTo;
-          const resolver = this.spawnSubtask(
-            task,
-            resolverAgent,
-            `Resolver conflito ${project.slug}`,
-            `Resolva o conflito de merge entre ${from} e ${into} no projeto ${project.slug}.`,
-          );
-          this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, {
-            task,
-            runId: run.runId,
-            payload: { slug: project.slug, from, into, reason: 'conflict', resolverTaskId: resolver.taskId },
-          });
-          this.coerceToWait(task, run, messages, [resolver.taskId], triggerEvents, 'merge conflict');
+          if (!(error instanceof GitConflictError) || resolver) throw error;
+          const child = this.spawnSubtask(task, this.agents.has('Engineer') ? 'Engineer' : task.assignedTo,
+            `Resolver conflito ${project.slug}`, `Resolva os conflitos em ${project.slug} e marque os arquivos resolvidos com git add.`, undefined,
+            { mergeResolution: { slug: project.slug, intoSha, sourceSha: source.sha } });
+          this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, { task, runId: run.runId, payload: {
+            slug: project.slug, from: source.name, into: this.gitBranchForTask(task), reason: 'conflict', resolverTaskId: child.taskId } });
+          this.coerceToWait(task, run, messages, [child.taskId], triggerEvents, 'merge conflict');
           return false;
         }
       }
@@ -1348,62 +1446,55 @@ export class Orquestrator extends EventEmitter {
   }
 
   private mergeIntegrationToDefault(task: Task): void {
-    for (const projectId of task.projectIds) {
-      const project = this.projects.get(projectId);
-      if (!project?.gitUrl) continue;
-      if (this.projectMergeLocks.has(project.slug)) {
-        this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, {
-          task,
-          payload: { slug: project.slug, reason: 'lock' },
-        });
-        throw new Error(`Merge em andamento para projeto ${project.slug}`);
-      }
-
-      this.projectMergeLocks.add(project.slug);
-      const mirrorDir = this.sandbox.resolveSubpath('.swarm', 'projects', project.slug, 'repo.git');
-      const integrationDir = this.taskFileStore.getTaskProjectWorkspaceDir(task.taskId, project.slug);
-      const mergeDir = this.sandbox.resolveSubpath('.swarm', 'projects', project.slug, 'merge-worktree');
+    const projects = this.gitProjects(task);
+    const candidate = task.reviewCandidate ?? (projects.length === 0 ? {} : undefined);
+    if (!candidate || projects.some(({ slug }) => !existsSync(this.worktreeDir(task, slug))) ||
+      !sameCandidate(candidate, this.projectHeads(task)) || task.reviewId !== this.reviewIdFor(task, candidate)) {
+      throw new ReviewChangedError('O destino Git ou o candidato mudou, ou o cartão ainda não possui revisão registrada. A task precisa de nova revisão.');
+    }
+    // Uma revisão rejeitada pode aguardar intervenção humana, mas o feedback
+    // deve gerar uma nova avaliação antes que um projeto com gate seja publicado.
+    if (projects.length && this.evaluationEnabled && this.requiresEvaluation(task) && !this.hasDoubleApproval(task)) {
+      throw new ReviewChangedError('O candidato precisa de aprovação de QA e Code Reviewer antes da publicação.');
+    }
+    // Validar todos os projetos antes da primeira publicação. O push por SHA é
+    // fast-forward e pode ser repetido se outro projeto falhar após o primeiro.
+    const publish = [];
+    for (const project of projects) {
+      const { slug, defaultBranch } = project;
+      if (this.projectMergeLocks.has(slug)) throw new Error(`Merge em andamento para projeto ${slug}`);
+      const mirror = this.mirrorDir(slug);
       try {
-        if (!existsSync(integrationDir)) continue;
-        this.gitRepo.removeWorktree(mirrorDir, mergeDir);
-        this.gitRepo.addWorktree(mirrorDir, mergeDir, project.defaultBranch, project.defaultBranch);
-        const fromSha = this.gitRepo.head(integrationDir);
-        const sha = this.gitRepo.merge(mergeDir, fromSha);
-        this.recordEvent(SWARM_EVENT_TYPE.BRANCH_MERGED, {
-          task,
-          payload: { slug: project.slug, from: this.gitBranchForTask(task), into: project.defaultBranch, sha },
-        });
-        // O merge acima vive só no mirror interno; publicamos o default no remote
-        // real do projeto (push() já injeta o GIT_ASKPASS). Sem isto o trabalho
-        // aprovado nunca chega ao origin. Dentro do lock de merge serializado.
-        try {
-          this.gitRepo.push(mergeDir, 'origin', project.defaultBranch);
-        } catch (pushError) {
-          // Falha de push não pode passar silenciosa: emite MERGE_BLOCKED (erro já
-          // redigido por git()) e propaga para o caller não marcar COMPLETED.
-          this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, {
-            task,
-            payload: {
-              slug: project.slug,
-              from: this.gitBranchForTask(task),
-              into: project.defaultBranch,
-              reason: 'push',
-              error: pushError instanceof Error ? pushError.message : String(pushError),
-            },
-          });
-          throw pushError;
-        }
+        this.gitRepo.ensureMirror(project.gitUrl!, mirror);
+        const sha = candidate[slug]!;
+        const remoteSha = this.gitRepo.revParse(mirror, `refs/remotes/origin/${defaultBranch}`);
+        const stale = this.gitRepo.hasChanges(this.worktreeDir(task, slug)) || !this.gitRepo.contains(mirror, sha, remoteSha) ||
+          this.implementationChildren(task).some((child) => child.projectIds.includes(slug) &&
+            (!isTerminalTaskStatus(child.status) || (child.status === TASK_STATUS.COMPLETED &&
+              !this.gitRepo.contains(mirror, sha, this.gitRepo.head(this.worktreeDir(child, slug))))));
+        if (stale) throw new ReviewChangedError(`O candidato de ${slug} mudou. A task precisa de nova revisão.`);
+        const delivered = remoteSha === sha && this.events.some((event) =>
+          event.type === SWARM_EVENT_TYPE.BRANCH_MERGED && event.taskId === task.taskId && event.payload?.slug === slug &&
+          event.payload.into === defaultBranch && event.payload.sha === sha && event.payload.reviewId === task.reviewId);
+        if (!delivered) publish.push(project);
       } catch (error) {
-        if (error instanceof GitConflictError) {
-          this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, {
-            task,
-            payload: { slug: project.slug, from: this.gitBranchForTask(task), into: project.defaultBranch, reason: 'conflict' },
-          });
-        }
+        this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, { task, payload: { slug, into: defaultBranch,
+          reason: error instanceof ReviewChangedError ? 'candidate_changed' : 'push', error: errorMessage(error) } });
+        throw error;
+      }
+    }
+    for (const { slug, gitUrl, defaultBranch } of publish) {
+      this.projectMergeLocks.add(slug);
+      try {
+        const sha = candidate[slug]!;
+        this.gitRepo.publish(this.mirrorDir(slug), gitUrl!, defaultBranch, sha);
+        this.recordEvent(SWARM_EVENT_TYPE.BRANCH_MERGED, { task,
+          payload: { slug, from: this.gitBranchForTask(task), into: defaultBranch, sha, reviewId: task.reviewId } });
+      } catch (error) {
+        this.recordEvent(SWARM_EVENT_TYPE.MERGE_BLOCKED, { task, payload: { slug, into: defaultBranch, reason: 'push', error: errorMessage(error) } });
         throw error;
       } finally {
-        this.gitRepo.removeWorktree(mirrorDir, mergeDir);
-        this.projectMergeLocks.delete(project.slug);
+        this.projectMergeLocks.delete(slug);
       }
     }
   }
@@ -1424,16 +1515,14 @@ export class Orquestrator extends EventEmitter {
     return task.options.parentId ? `kca/${rootTaskId}/${task.taskId}` : `kca/${task.taskId}/integration`;
   }
 
-  private latestCommitSha(taskId: string, slug: string): string | undefined {
-    for (let i = this.events.length - 1; i >= 0; i -= 1) {
-      const event = this.events[i];
-      if (
-        event?.type === SWARM_EVENT_TYPE.COMMIT_CREATED &&
-        event.taskId === taskId &&
-        event.payload?.slug === slug &&
-        typeof event.payload.sha === 'string'
-      ) {
-        return event.payload.sha;
+  private recordedGitHead(task: Task, slug: string): string | undefined {
+    const branch = this.gitBranchForTask(task);
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const event = this.events[i]!;
+      if (event.taskId !== task.taskId || event.payload?.slug !== slug) continue;
+      if (event.type === SWARM_EVENT_TYPE.WORKTREE_CREATED) return event.payload.baseSha as string;
+      if (event.type === SWARM_EVENT_TYPE.COMMIT_CREATED || (event.type === SWARM_EVENT_TYPE.BRANCH_MERGED && event.payload.into === branch)) {
+        return event.payload.sha as string;
       }
     }
     return undefined;
@@ -1515,7 +1604,7 @@ export class Orquestrator extends EventEmitter {
   async runTask(taskId: string, triggerEvents: SwarmEvent[] = [], poolSignal?: AbortSignal): Promise<void> {
     const task = this.tasks.get(taskId);
     if (!task || isTerminalTaskStatus(task.status)) return;
-    if (this.runningTaskIds.has(taskId)) return;
+    if (this.shuttingDown || this.runningTaskIds.has(taskId)) return;
 
     const agent = this.agents.get(task.options.assignedTo);
     if (!agent) throw new Error(`Agente ${task.options.assignedTo} não encontrado`);
@@ -1609,10 +1698,12 @@ export class Orquestrator extends EventEmitter {
         this.persist();
         return;
       }
-      const isManagerRoot = !task.options.parentId && task.options.assignedTo === MANAGER_AGENT;
-      if (decision.status === 'completed' && !isManagerRoot) this.commitProjectWorktrees(task, run.runId);
-      task.technicalRetryCount = 0;
       this.applyDecision(task, run, decision, triggerEvents, task.subtaskIds.slice(subtasksBefore));
+      if (task.technicalRetryCount > 0) {
+        task.technicalRetryCount = 0;
+        this.markTaskDirty(task);
+        this.persist();
+      }
     } catch (error) {
       // A cancelled run (pause/move/cancel) must not be retried or failed.
       if (error instanceof RunCancelledError || controller.signal.aborted || task.activeRunId !== run.runId) {
@@ -1629,13 +1720,23 @@ export class Orquestrator extends EventEmitter {
   }
 
   async waitUntilSettled(rootTask: Task): Promise<void> {
-    return new Promise<void>((resolve) => {
-      const check = () => {
-        if (isTerminalTaskStatus(rootTask.status)) return resolve();
-        if (this.options.stopWhenWaiting && rootTask.status === TASK_STATUS.WAITING && this.isQuiescent())
-          return resolve();
-        this.once('state:changed', check);
+    return new Promise<void>((resolve, reject) => {
+      const fail = (error: Error) => {
+        this.off('state:changed', check);
+        this.off('writer:failed', fail);
+        reject(error);
       };
+      const check = () => {
+        if (this.writeFailure) return fail(this.writeFailure);
+        const waiting = this.options.stopWhenWaiting && rootTask.status === TASK_STATUS.WAITING && this.isQuiescent();
+        if (isTerminalTaskStatus(rootTask.status) || waiting) {
+          this.off('writer:failed', fail);
+          resolve();
+        } else {
+          this.once('state:changed', check);
+        }
+      };
+      this.once('writer:failed', fail);
       check();
     });
   }
@@ -1656,6 +1757,8 @@ export class Orquestrator extends EventEmitter {
       waitingReason: task.waitingReason,
       failureReason: task.failureReason,
       evaluationVerdict: task.evaluationVerdict,
+      reviewCandidate: task.options.evaluationCandidate ?? task.reviewCandidate,
+      reviewId: task.options.evaluationReviewId ?? task.reviewId,
       depth: task.depth,
       maxDepth: MAX_TASK_DEPTH,
       canCreateSubtasks: task.depth < MAX_TASK_DEPTH && task.subtaskIds.length < MAX_SUBTASKS_PER_TASK,
@@ -1748,10 +1851,11 @@ export class Orquestrator extends EventEmitter {
   // -----------------------------------------------------------------------
 
   persist(): void {
+    this.assertWriter();
     this.flushDirtyTasks();
     // Events are appended incrementally to events.jsonl (eventStore), so the
     // snapshot only carries tasks + roots + counters — no O(events) rewrite.
-    this.snapshotStore.saveSnapshot(this.tasks, this.rootTaskIds, this.nextSeq, this.projects.values());
+    this.snapshotStore.saveSnapshot(this.tasks, this.rootTaskIds, this.nextSeq, this.projects.values(), this.events.length);
   }
 
   persistTask(task: Task): void {
@@ -1784,6 +1888,7 @@ export class Orquestrator extends EventEmitter {
     description: string,
     fileType: string,
   ): TaskArtifact {
+    this.assertWriter();
     // Idempotent: skip if artifact with same path already exists
     const existingPath = this.taskFileStore.writeArtifactFile(task.taskId, fileName, content);
     const existing = task.artifacts.find((a) => a.path === existingPath);
@@ -1799,6 +1904,7 @@ export class Orquestrator extends EventEmitter {
   }
 
   updateArtifactContent(taskId: string, fileName: string, content: string): Task {
+    this.assertWriter();
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task ${taskId} não encontrada`);
 
@@ -2031,10 +2137,17 @@ export class Orquestrator extends EventEmitter {
         return JSON.stringify({ status: 'waiting', question });
       },
     });
-    return tools;
+    return tools.map((tool) => ({
+      ...tool,
+      execute: (params) => {
+        if (this.shuttingDown) throw new Error('Orquestrador encerrado');
+        return tool.execute(params);
+      },
+    }));
   }
 
   shutdown(): void {
+    if (this.shuttingDown) return;
     this.shuttingDown = true;
     this.taskQueue = [];
     this.queuedTaskIds.clear();
@@ -2054,8 +2167,15 @@ export class Orquestrator extends EventEmitter {
       clearInterval(this.deadlineTimer);
       this.deadlineTimer = undefined;
     }
-    this.persist();
-    this.emit('state:changed');
+    try {
+      if (!this.writeFailure) {
+        this.persist();
+        this.emit('state:changed');
+      }
+    } finally {
+      this.releaseWriter?.();
+      this.releaseWriter = undefined;
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -2306,6 +2426,21 @@ export class Orquestrator extends EventEmitter {
       }
     }
 
+    const sanitizedMessages = sanitizeMessages(decision.messages);
+    if (task.options.evaluationCandidate) {
+      const changed = this.gitProjects(task).some(({ slug }) => this.gitRepo.hasChanges(this.worktreeDir(task, slug)));
+      if (changed || !sameCandidate(task.options.evaluationCandidate, this.projectHeads(task))) {
+        throw new Error('O checkout do avaliador difere da revisão candidata.');
+      }
+    } else {
+      this.commitProjectWorktrees(task, run.runId);
+      if (!this.reconcileSubtaskBranches(task, run, sanitizedMessages, triggerEvents)) return;
+      if (isManagerRoot) {
+        task.reviewCandidate = this.projectHeads(task);
+        task.reviewId = this.reviewIdFor(task, task.reviewCandidate);
+      }
+    }
+
     // Independent-evaluation gate (§8.2): a Manager root that produced work must
     // pass through segregated QA + Code Reviewer subtasks before it can reach
     // REVIEW. The first time we hit completion we spawn the evaluators and wait;
@@ -2321,15 +2456,11 @@ export class Orquestrator extends EventEmitter {
       return;
     }
 
-    // Sanitize result messages: remove raw technical errors before showing to user
-    const sanitizedMessages = sanitizeMessages(decision.messages);
-
     // Record an evaluator's verdict (QA / Code Reviewer subtask) for the gate.
-    if (decision.verdict) task.evaluationVerdict = decision.verdict;
+    if (task.options.evaluationCandidate || decision.verdict) task.evaluationVerdict = decision.verdict;
 
     this.markEventsProcessed(task, triggerEvents);
     task.resultMessages = task.appendAgentMessages(sanitizedMessages);
-    if (isManagerRoot && !this.reconcileSubtaskBranches(task, run, sanitizedMessages, triggerEvents)) return;
     this.completeActiveRun(task, run);
     this.markTaskDirty(task);
     this.recordEvent(SWARM_EVENT_TYPE.RUN_COMPLETED, {
@@ -2384,16 +2515,24 @@ export class Orquestrator extends EventEmitter {
         task,
         runId: run.runId,
         messages: task.resultMessages,
+        payload: { candidate: task.reviewCandidate, reviewId: task.reviewId },
       });
       if (this.shouldAutoMerge(task)) {
-        this.mergeIntegrationToDefault(task);
+        try {
+          this.mergeIntegrationToDefault(task);
+        } catch (error) {
+          // O run já foi encerrado acima. A falha de entrega pertence à mesma
+          // tentativa e ainda precisa ser contabilizada pelo caminho de retry.
+          task.activeRunId = run.runId;
+          throw error;
+        }
         task.setStatus(TASK_STATUS.COMPLETED, { force: true, waitingReason: undefined });
         task.metrics.finishedAt = new Date().toISOString();
         this.recordEvent(SWARM_EVENT_TYPE.TASK_COMPLETED, {
           task,
           runId: run.runId,
           messages: task.resultMessages,
-          payload: { autoMerge: true },
+          payload: { autoMerge: true, candidate: task.reviewCandidate, reviewId: task.reviewId },
         });
       }
     } else {
@@ -2402,6 +2541,7 @@ export class Orquestrator extends EventEmitter {
         task,
         runId: run.runId,
         messages: task.resultMessages,
+        payload: { candidate: task.options.evaluationCandidate, reviewId: task.options.evaluationReviewId, verdict: task.evaluationVerdict },
       });
     }
     this.persist();
@@ -2686,18 +2826,17 @@ export class Orquestrator extends EventEmitter {
   // -----------------------------------------------------------------------
 
   private static readonly MAX_EVAL_ROUNDS = 2;
-  private evaluationRounds = new Map<string, number>();
 
   private evaluatorAgents(): string[] {
     return ['Code Reviewer', 'QA'].filter((name) => this.agents.has(name));
   }
 
   private requiresEvaluation(task: Task): boolean {
-    return (
-      !task.options.parentId &&
-      task.options.assignedTo === MANAGER_AGENT &&
-      (task.artifacts.length > 0 || task.subtaskIds.length > 0)
-    );
+    if (task.parentId || task.assignedTo !== MANAGER_AGENT) return false;
+    if (task.artifacts.length || task.subtaskIds.length) return true;
+    const candidate = task.reviewCandidate;
+    return candidate !== undefined && this.gitProjects(task).some(({ slug, defaultBranch }) =>
+      candidate[slug] !== this.gitRepo.revParse(this.mirrorDir(slug), `refs/remotes/origin/${defaultBranch}`));
   }
 
   private directEvaluators(task: Task): Task[] {
@@ -2705,8 +2844,17 @@ export class Orquestrator extends EventEmitter {
     return this.getSubtasks(task).filter((st) => names.has(st.options.assignedTo));
   }
 
+  private currentEvaluators(task: Task): Task[] {
+    // Reabrir para correção invalida as aprovações anteriores, inclusive se o
+    // humano rejeitou uma revisão que conservou os mesmos arquivos.
+    const resumed = this.lastResume(task);
+    return this.directEvaluators(task).filter((child) =>
+      child.options.evaluationReviewId === task.reviewId && sameCandidate(child.options.evaluationCandidate, task.reviewCandidate) &&
+      this.events.some((event) => event.seq > resumed && event.taskId === child.taskId && event.type === SWARM_EVENT_TYPE.SUBTASK_CREATED));
+  }
+
   private hasPendingEvaluators(task: Task): boolean {
-    return this.directEvaluators(task).some((st) => !isTerminalTaskStatus(st.status));
+    return this.currentEvaluators(task).some((st) => !isTerminalTaskStatus(st.status));
   }
 
   /** Both QA and Code Reviewer (their latest round) completed with verdict approved. */
@@ -2714,7 +2862,7 @@ export class Orquestrator extends EventEmitter {
     const evaluators = this.evaluatorAgents();
     if (evaluators.length === 0) return true; // none configured → no gate
     return evaluators.every((name) => {
-      const subs = this.directEvaluators(task).filter((st) => st.options.assignedTo === name);
+      const subs = this.currentEvaluators(task).filter((st) => st.options.assignedTo === name);
       const latest = subs[subs.length - 1];
       return Boolean(
         latest && latest.status === TASK_STATUS.COMPLETED && latest.evaluationVerdict === 'approved',
@@ -2733,8 +2881,7 @@ export class Orquestrator extends EventEmitter {
     messages: AgentOutputMessage[],
     triggerEvents: SwarmEvent[],
   ): void {
-    const round = (this.evaluationRounds.get(task.taskId) ?? 0) + 1;
-    this.evaluationRounds.set(task.taskId, round);
+    const round = 1 + this.currentEvaluators(task).filter((child) => child.assignedTo === this.evaluatorAgents()[0]).length;
     if (round > Orquestrator.MAX_EVAL_ROUNDS) {
       // Did not converge — fall through to the normal completion path (the gate
       // is satisfied by giving up, so the human reviewer decides).
@@ -2742,13 +2889,13 @@ export class Orquestrator extends EventEmitter {
         task,
         'Avaliacao independente nao convergiu apos os rounds configurados; encaminhando para revisao humana.',
       );
-      this.evaluationRounds.delete(task.taskId);
       this.finishManagerReview(task, run, messages, triggerEvents);
       return;
     }
     const artifactList = task.artifacts.map((a) => `- ${a.path} (${a.fileType}): ${a.description}`).join('\n');
     const reviewContext = [
       'Avalie o trabalho entregue de forma CETICA e independente.',
+      `Revisões por projeto: ${JSON.stringify(task.reviewCandidate)}`,
       'Resultado do executor:',
       ...messages.map((m) => m.text ?? ''),
       artifactList ? `Artefatos:\n${artifactList}` : 'Sem artefatos.',
@@ -2758,7 +2905,7 @@ export class Orquestrator extends EventEmitter {
     const created: string[] = [];
     for (const name of this.evaluatorAgents()) {
       const title = `${name}: revisao (round ${round})`;
-      const sub = this.spawnSubtask(task, name, title, reviewContext);
+      const sub = this.spawnSubtask(task, name, title, reviewContext, undefined, { evaluationCandidate: task.reviewCandidate, evaluationReviewId: task.reviewId });
       created.push(sub.taskId);
     }
     this.postAgentMessage(task, `Avaliacao independente: delegada a ${this.evaluatorAgents().join(' + ')}.`);
@@ -2780,7 +2927,7 @@ export class Orquestrator extends EventEmitter {
     const dod = this.checkDoD(task);
     this.recordClosingProgressEntry(task, dod);
     task.setStatus(TASK_STATUS.REVIEW, { force: true, waitingReason: undefined });
-    this.recordEvent(SWARM_EVENT_TYPE.TASK_REVIEW, { task, runId: run.runId, messages: task.resultMessages });
+    this.recordEvent(SWARM_EVENT_TYPE.TASK_REVIEW, { task, runId: run.runId, messages: task.resultMessages, payload: { candidate: task.reviewCandidate, reviewId: task.reviewId } });
     this.persist();
   }
 
@@ -3138,35 +3285,43 @@ export class Orquestrator extends EventEmitter {
   // -----------------------------------------------------------------------
 
   private loadState(): void {
-    // The event log is the append-only source of truth; always load it from the
-    // jsonl rather than the snapshot (which no longer embeds it).
-    this.events = this.eventStore.loadAll();
+    const records = this.eventStore.recover();
+    this.events = records.map(({ taskChange: _projection, ...event }) => event);
     const snapshot = this.snapshotStore.loadSnapshot();
+    const highestSeq = records.reduce((max, event) => Math.max(max, event.seq), 0);
+    this.nextSeq = Math.max(snapshot?.nextSeq ?? 1, highestSeq + 1);
+    let cursor = 0;
     if (snapshot) {
-      this.nextSeq =
-        snapshot.nextSeq ?? this.events.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
-      this.rootTaskIds = uniqueStrings(snapshot.rootTaskIds ?? []);
-      for (const serializedTask of snapshot.tasks ?? []) {
-        const task = TaskImpl.fromSerialized(serializedTask);
+      // Snapshots antigos identificam a próxima sequência, os novos guardam a
+      // posição física para também tolerar sequências repetidas em logs legados.
+      cursor = snapshot.eventCount ?? legacySnapshotCursor(records, snapshot.nextSeq);
+      if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > records.length) {
+        throw new Error('O histórico de eventos é menor ou incompatível com o cursor do snapshot');
+      }
+      this.rootTaskIds = uniqueStrings(snapshot.rootTaskIds);
+      for (const serialized of snapshot.tasks) {
+        const task = TaskImpl.fromSerialized(serialized);
         this.tasks.set(task.taskId, task);
-        if (!task.options.parentId && !this.rootTaskIds.includes(task.taskId)) {
-          this.rootTaskIds.push(task.taskId);
-        }
-      }
-      // Load chats from file store
-      for (const task of this.tasks.values()) {
+        if (!task.parentId && !this.rootTaskIds.includes(task.taskId)) this.rootTaskIds.push(task.taskId);
         const chat = this.taskFileStore.loadChat(task.taskId);
-        if (chat.length > 0) {
-          task.chat = chat;
-        }
+        if (chat.length) task.chat = chat;
       }
-    } else {
-      this.nextSeq = this.events.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
-      this.replayEventsMinimal();
     }
-
-    this.loadProjectProjection(snapshot?.projects);
-    this.applyTaskProjectLinkEvents();
+    // O cursor conta linhas físicas. Uma retransmissão idêntica conserva
+    // ambas as linhas para auditoria e participa uma única vez da projeção.
+    const seen = new Set<string>();
+    const projectEvents: EventRecord[] = [];
+    const tail: EventRecord[] = [];
+    for (const [index, event] of records.entries()) {
+      if (seen.has(event.eventId)) continue;
+      seen.add(event.eventId);
+      if (index >= cursor) tail.push(event);
+      if (event.type.startsWith('PROJECT_') && (index >= cursor || !snapshot?.projects)) {
+        projectEvents.push(event);
+      }
+    }
+    this.loadProjectProjection(snapshot?.projects, projectEvents);
+    this.replayTaskEvents(tail);
     // events.jsonl stores each event as appended (processedByTaskIds: []). That
     // per-task consumption flag is mutated in-place after append and only the
     // wait groups persist it, so rebuild it from the loaded runs' processedEventIds.
@@ -3175,6 +3330,7 @@ export class Orquestrator extends EventEmitter {
     this.deriveIdCounters();
     this.recoverStatusesAfterCrash();
     this.reseedBudget();
+    for (const task of this.tasks.values()) this.taskHistory.prepare(task, true).commit();
   }
 
   /**
@@ -3226,7 +3382,12 @@ export class Orquestrator extends EventEmitter {
       task = Math.max(task, suffix(t.taskId, 'task'));
       for (const r of t.runs) run = Math.max(run, suffix(r.runId, 'run'));
     }
-    const evt = this.events.reduce((max, e) => Math.max(max, suffix(e.eventId, 'evt')), 0);
+    let evt = 0;
+    for (const event of this.events) {
+      task = Math.max(task, suffix(event.taskId, 'task'));
+      run = Math.max(run, suffix(event.runId, 'run'));
+      evt = Math.max(evt, suffix(event.eventId, 'evt'));
+    }
     this.idCounters = { task, run, evt };
   }
 
@@ -3247,41 +3408,35 @@ export class Orquestrator extends EventEmitter {
     return normalized;
   }
 
-  private loadProjectProjection(snapshotProjects?: ProjectData[]): void {
-    this.projects.clear();
-    const seed = snapshotProjects?.length ? snapshotProjects : this.projectFileStore.listProjects();
-    for (const project of seed) {
-      this.projects.set(project.slug, project);
-      this.projectFileStore.saveProject(project);
-    }
-    for (const event of this.events) {
+  private loadProjectProjection(snapshot: ProjectData[] | undefined, events: SwarmEvent[]): void {
+    const existing = this.projectFileStore.listProjects();
+    for (const project of snapshot ?? existing) this.projects.set(project.slug, project);
+    const onDisk = new Map(existing.map((project) => [project.slug, project]));
+    const deleted = new Set<string>();
+    for (const event of events) {
       if (event.type === SWARM_EVENT_TYPE.PROJECT_CREATED || event.type === SWARM_EVENT_TYPE.PROJECT_UPDATED) {
         const project = event.payload?.project as ProjectData | undefined;
-        if (!project?.slug) continue;
-        this.projects.set(project.slug, project);
+        if (project?.slug) this.projects.set(project.slug, project);
+      }
+      if (event.type === SWARM_EVENT_TYPE.PROJECT_DELETED && typeof event.payload?.slug === 'string') {
+        deleted.add(event.payload.slug);
+        this.projects.delete(event.payload.slug);
+      }
+    }
+    // Reconcilia apenas o resultado final. Um DELETE antigo não pode apagar
+    // o mirror de outro projeto criado posteriormente com o mesmo slug.
+    for (const slug of deleted) {
+      if (!this.projects.has(slug)) this.projectFileStore.deleteProject(slug);
+    }
+    for (const project of this.projects.values()) {
+      if (JSON.stringify(onDisk.get(project.slug)) !== JSON.stringify(project)) {
         this.projectFileStore.saveProject(project);
       }
-      if (event.type === SWARM_EVENT_TYPE.PROJECT_DELETED) {
-        const slug = event.payload?.slug;
-        if (typeof slug !== 'string') continue;
-        this.projects.delete(slug);
-        this.projectFileStore.deleteProject(slug);
-      }
     }
   }
 
-  private applyTaskProjectLinkEvents(): void {
-    for (const event of this.events) {
-      if (event.type !== SWARM_EVENT_TYPE.TASK_PROJECT_LINKED || !event.taskId) continue;
-      const task = this.tasks.get(event.taskId);
-      const projectIds = event.payload?.projectIds;
-      if (!task || !Array.isArray(projectIds)) continue;
-      task.options.projectIds = this.normalizeProjectIds(projectIds.filter((id): id is string => typeof id === 'string'));
-    }
-  }
-
-  private replayEventsMinimal(): void {
-    for (const event of this.events) {
+  private replayTaskEvents(events: EventRecord[]): void {
+    for (const event of events) {
       const maybeTask = event.payload?.task as SerializedTask | undefined;
       if (
         (event.type === SWARM_EVENT_TYPE.TASK_CREATED ||
@@ -3290,6 +3445,13 @@ export class Orquestrator extends EventEmitter {
         typeof maybeTask.options?.taskId === 'string'
       ) {
         const task = TaskImpl.fromSerialized(maybeTask);
+        const chat = this.taskFileStore.loadChat(task.taskId);
+        if (chat.length) task.chat = chat;
+        const parent = task.parentId ? this.tasks.get(task.parentId) : undefined;
+        if (parent && !parent.subtaskIds.includes(task.taskId)) {
+          parent.subtaskIds.push(task.taskId);
+          this.markTaskDirty(parent);
+        }
         this.tasks.set(task.taskId, task);
         if (!task.options.parentId && !this.rootTaskIds.includes(task.taskId)) {
           this.rootTaskIds.push(task.taskId);
@@ -3298,109 +3460,19 @@ export class Orquestrator extends EventEmitter {
       if (event.taskId) {
         const task = this.tasks.get(event.taskId);
         if (!task) continue;
-        // Status transitions (force: restoration, not a live transition).
-        if (event.type === SWARM_EVENT_TYPE.TASK_QUEUED) task.status = TASK_STATUS.QUEUED;
-        if (event.type === SWARM_EVENT_TYPE.TASK_STARTED) task.status = TASK_STATUS.RUNNING;
-        if (event.type === SWARM_EVENT_TYPE.TASK_WAITING) {
-          task.status = TASK_STATUS.WAITING;
-          task.waitingReason =
-            (event.payload?.waitingReason as import('../domain/task.js').TaskWaitingReason | undefined) ??
-            task.waitingReason ?? 'subtasks';
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_SUSPENDED) {
-          task.status = TASK_STATUS.SUSPENDED;
-          task.failureReason = 'human_timeout';
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_RESUMED) {
-          task.status = TASK_STATUS.PENDING;
-          task.waitingReason = undefined;
-          task.failureReason = undefined;
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_COMPLETED) {
-          task.status = TASK_STATUS.COMPLETED;
-          task.waitingReason = undefined;
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_FAILED) {
-          task.status = TASK_STATUS.FAILED;
-          task.failureReason = (event.payload?.failureReason as import('../domain/task.js').FailureReason) ?? task.failureReason;
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_CANCELLED) {
-          task.status = TASK_STATUS.CANCELLED;
-          task.failureReason = 'cancelled_by_user';
-        }
-        if (event.type === SWARM_EVENT_TYPE.TASK_REVIEW) task.status = TASK_STATUS.REVIEW;
-        // --- Run reconstruction (epochs + wait groups) ---
-        if (event.type === SWARM_EVENT_TYPE.RUN_STARTED && event.runId) {
-          if (!task.runs.some((r) => r.runId === event.runId)) {
-            task.runs.push({
-              runId: event.runId,
-              status: 'RUNNING',
-              epoch: task.runs.length + 1,
-              waitGroups: [],
-              resultMessages: [],
-              createdAt: event.ts,
-              startedAt: event.ts,
-            });
+        if (event.type === SWARM_EVENT_TYPE.TASK_ARCHIVED) {
+          const family = (event.payload?.archivedTaskIds as string[] | undefined) ?? [task.taskId];
+          for (const id of family) {
+            this.tasks.delete(id);
+            this.dirtyTaskIds.delete(id);
           }
-          task.activeRunId = event.runId;
+          this.rootTaskIds = this.rootTaskIds.filter((id) => id !== task.taskId);
+          continue;
         }
-        if (event.type === SWARM_EVENT_TYPE.WAIT_GROUP_REGISTERED && event.runId && event.payload?.group) {
-          const run = task.runs.find((r) => r.runId === event.runId);
-          const g = event.payload.group as AgentWaitGroup;
-          if (run && !run.waitGroups.some((wg) => wg.waitId === g.waitId)) {
-            run.waitGroups.push({ waitId: g.waitId, mode: g.mode, taskIds: [...g.taskIds], processedEventIds: [], status: WAIT_GROUP_STATUS.WAITING as 'WAITING' });
-            run.status = 'WAITING';
-            task.activeRunId = event.runId;
-          }
-        }
-        if ((event.type === SWARM_EVENT_TYPE.RUN_COMPLETED) && event.runId) {
-          const run = task.runs.find((r) => r.runId === event.runId);
-          if (run) { run.status = 'COMPLETED'; run.completedAt = event.ts; for (const wg of run.waitGroups) wg.status = WAIT_GROUP_STATUS.PROCESSED; }
-          if (task.activeRunId === event.runId) task.activeRunId = undefined;
-        }
-        if ((event.type === SWARM_EVENT_TYPE.RUN_FAILED || event.type === SWARM_EVENT_TYPE.RUN_TIMEOUT) && event.runId) {
-          const run = task.runs.find((r) => r.runId === event.runId);
-          if (run) { run.status = event.type === SWARM_EVENT_TYPE.RUN_TIMEOUT ? 'TIMEOUT' : 'FAILED'; run.completedAt = event.ts; }
-        }
-        // --- Metrics reconstruction from heartbeat (latest wins) ---
-        if (event.type === SWARM_EVENT_TYPE.HEARTBEAT && event.payload) {
-          const tokens = event.payload.tokens as TaskMetrics['tokens'] | undefined;
-          if (tokens) task.metrics.tokens = { ...tokens };
-          if (typeof event.payload.cost === 'number') task.metrics.cost = event.payload.cost;
-          if (typeof event.payload.durationMs === 'number') task.metrics.durationMs = event.payload.durationMs;
-        }
-        // Chat reconstruction from MESSAGE_APPENDED + terminal/run message payloads.
-        const chatBearing =
-          event.type === SWARM_EVENT_TYPE.MESSAGE_APPENDED ||
-          event.type === SWARM_EVENT_TYPE.RUN_COMPLETED ||
-          event.type === SWARM_EVENT_TYPE.TASK_COMPLETED ||
-          event.type === SWARM_EVENT_TYPE.TASK_REVIEW ||
-          event.type === SWARM_EVENT_TYPE.TASK_FAILED;
-        if (chatBearing && event.messages) {
-          for (const msg of event.messages) {
-            const exists = task.chat.some(
-              (c) => (msg.eventId && c.eventId === msg.eventId) || (c.ts === msg.ts && c.role === msg.role && c.text === msg.text),
-            );
-            if (!exists) task.chat.push(msg);
-          }
-          if (event.type !== SWARM_EVENT_TYPE.MESSAGE_APPENDED) task.resultMessages = event.messages;
-        }
-        // Artifact reconstruction
-        if (event.type === SWARM_EVENT_TYPE.ARTIFACT_CREATED && event.payload?.artifact) {
-          const artifact = event.payload.artifact as import('../domain/task.js').TaskArtifact;
-          const exists = task.artifacts.some((a) => a.path === artifact.path);
-          if (!exists) task.artifacts.push(artifact);
-        }
-      }
-    }
-    // Drop archived families so replay-only recovery matches snapshot recovery.
-    for (const event of this.events) {
-      if (event.type !== SWARM_EVENT_TYPE.TASK_ARCHIVED) continue;
-      const ids = (event.payload?.archivedTaskIds as string[] | undefined) ?? [];
-      for (const id of ids) this.tasks.delete(id);
-      if (event.taskId) {
-        this.tasks.delete(event.taskId);
-        this.rootTaskIds = this.rootTaskIds.filter((id) => id !== event.taskId);
+        this.markTaskDirty(task);
+        if (event.taskChange) applyTaskChange(task, event.taskChange);
+        else applyLegacyTaskEvent(task, event, this.events);
+        applyReviewEvidence(task, event);
       }
     }
   }
@@ -3429,7 +3501,7 @@ export class Orquestrator extends EventEmitter {
         task.setStatus(TASK_STATUS.PENDING, { force: true });
         this.markTaskDirty(task);
       }
-      if (task.status === TASK_STATUS.WAITING && task.waitingReason !== 'human' && !this.hasValidActiveWait(task)) {
+      if (task.status === TASK_STATUS.WAITING && task.waitingReason !== 'human' && task.waitingReason !== 'validation' && !this.hasValidActiveWait(task)) {
         // WAITING(human) is preserved across restart (the deadline monitor still
         // tracks it); only stale subtask-waits with no live dependency are reset.
         task.setStatus(TASK_STATUS.PENDING, { force: true });
@@ -3449,7 +3521,7 @@ export class Orquestrator extends EventEmitter {
     if (!run || run.status !== 'WAITING') return false;
     return run.waitGroups.some(
       (group) =>
-        group.status === 'WAITING' &&
+        group.status !== 'PROCESSED' &&
         group.taskIds.length > 0 &&
         group.taskIds.every((tid) => {
           const dependency = this.tasks.get(tid);
@@ -3496,6 +3568,11 @@ export class Orquestrator extends EventEmitter {
   // Private: events, budget, queue helpers
   // -----------------------------------------------------------------------
 
+  private assertWriter(): void {
+    if (this.writeFailure) throw this.writeFailure;
+    if (!this.releaseWriter) throw new Error('O escritor deste diretório de dados está encerrado');
+  }
+
   private recordEvent(
     type: SwarmEventType,
     args: {
@@ -3507,34 +3584,20 @@ export class Orquestrator extends EventEmitter {
       payload?: Record<string, unknown>;
     } = {},
   ): SwarmEvent {
-    const allowDuplicateTerminalEvent = args.payload?.allowDuplicateTerminalEvent === true;
-    if (
-      !allowDuplicateTerminalEvent &&
-      (type === SWARM_EVENT_TYPE.TASK_COMPLETED ||
-        type === SWARM_EVENT_TYPE.TASK_FAILED ||
-        type === SWARM_EVENT_TYPE.TASK_CANCELLED) &&
-      args.task
-    ) {
-      const alreadyRecorded = this.events.some(
-        (event) =>
-          event.type === type &&
-          event.taskId === args.task?.taskId &&
-          event.runId === args.runId,
-      );
-      if (alreadyRecorded) {
-        return this.events.find(
-          (event) =>
-            event.type === type &&
-            event.taskId === args.task?.taskId &&
-            event.runId === args.runId,
-        ) as SwarmEvent;
-      }
+    this.assertWriter();
+    // As ações manuais já verificam o estado de entrada. Após reabrir a
+    // tarefa, o novo cancelamento ou aceite é uma transição distinta.
+    const terminal = type === SWARM_EVENT_TYPE.TASK_COMPLETED ||
+      type === SWARM_EVENT_TYPE.TASK_FAILED || type === SWARM_EVENT_TYPE.TASK_CANCELLED;
+    if (terminal && args.runId && args.task) {
+      const existing = this.events.find((event) =>
+        event.type === type && event.taskId === args.task?.taskId && event.runId === args.runId);
+      if (existing) return existing;
     }
-    const payload = args.payload ? { ...args.payload } : undefined;
-    if (payload) delete payload.allowDuplicateTerminalEvent;
+    const payload = args.payload;
 
     const event: SwarmEvent = {
-      seq: this.nextSeq++,
+      seq: this.nextSeq,
       eventId: this.nextId('evt'),
       type,
       taskId: args.task?.taskId,
@@ -3542,12 +3605,29 @@ export class Orquestrator extends EventEmitter {
       runId: args.runId,
       waitId: args.waitId,
       ts: new Date().toISOString(),
-      messages: args.messages,
+      messages: args.messages ? structuredClone(args.messages) : undefined,
       processedByTaskIds: [],
-      payload,
+      payload: payload ? structuredClone(payload) : undefined,
     };
+    const created = type === SWARM_EVENT_TYPE.TASK_CREATED || type === SWARM_EVENT_TYPE.SUBTASK_CREATED;
+    const update = args.task ? this.taskHistory.prepare(args.task, created) : undefined;
+    try {
+      this.eventStore.append({ ...event, taskChange: update?.change });
+    } catch (cause) {
+      // A operação pode ter anexado parte da linha. Somente um novo boot pode
+      // reconciliar o histórico antes de aceitar mutações ou salvar snapshots.
+      this.writeFailure = new Error('Falha ao gravar o histórico de eventos. Reinicie o escritor.', { cause });
+      // O servidor drena as rotas e a CLI encerra a execução antes de liberar
+      // o diretório. A instância isolada sem consumidor pode fechar já.
+      if (!this.emit('writer:failed', this.writeFailure)) this.shutdown();
+      throw this.writeFailure;
+    }
+    update?.commit();
+    this.nextSeq++;
     this.events.push(event);
-    this.eventStore.append(event);
+    if (type === SWARM_EVENT_TYPE.TASK_ARCHIVED) {
+      for (const id of (payload?.archivedTaskIds as string[] | undefined) ?? []) this.taskHistory.forget(id);
+    }
     console.log(formatSwarmEvent(event));
     // Push every recorded event so the UI updates in real time. Relying on
     // 'state:changed' alone misses most events (it is emitted sparsely and only

@@ -12,6 +12,8 @@ export interface ApiTask {
   subtaskIds: string[];
   runtimeConfig: { model?: string; effort?: string; agent?: string };
   metadata: {
+    reviewCandidate?: Record<string, string>;
+    reviewId?: string;
     taskId: string;
     title: string;
     assignedTo: string;
@@ -149,10 +151,10 @@ export interface ApiCodexDeviceLogin {
 }
 
 export interface ApiUserProfile {
-  id: number;
+  id: string;
   login: string;
   name: string | null;
-  avatar_url: string;
+  avatar_url: string | null;
   provider: string;
 }
 

@@ -5,6 +5,7 @@ import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Card } from '@/components/ui/card';
 import { StatusBadge } from './StatusBadge';
+import { ReviewRevisions } from './ReviewRevisions';
 import { useKanbanStore } from '@/stores/kanbanStore';
 import { cn } from '@/lib/utils';
 import type { Task } from '@/types/task';
@@ -115,6 +116,8 @@ export function TaskCard({ task }: TaskCardProps) {
 
         {/* Título */}
         <p className="mb-2 line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-tight group-hover:text-white">{task.title}</p>
+
+        <ReviewRevisions task={task} />
 
         {/* Status + ancestors */}
         <div className="flex items-center justify-between gap-1">

@@ -69,6 +69,7 @@ export async function runServer(config: SwarmConfig): Promise<void> {
   try {
     server = await startServer(orquestrator, logger, serverOptions);
   } catch (error) {
+    orquestrator.shutdown();
     if ((error as { code?: string }).code === 'EADDRINUSE') {
       logger.error(
         `Porta ${config.port} ja esta em uso. Provavelmente ha um servidor antigo rodando. ` +
@@ -81,18 +82,25 @@ export async function runServer(config: SwarmConfig): Promise<void> {
 
   // Graceful shutdown
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (exitCode: number) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info('Recebido sinal de desligamento...');
-    orquestrator.shutdown();
-    await server.close();
+    try {
+      await server.close();
+    } finally {
+      orquestrator.shutdown();
+    }
     logger.info('Servidor encerrado.');
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', () => { void shutdown(0); });
+  process.once('SIGTERM', () => { void shutdown(0); });
+  orquestrator.once('writer:failed', (error: Error) => {
+    logger.error(error.message);
+    void shutdown(1);
+  });
 
   printBanner(config, version);
 }

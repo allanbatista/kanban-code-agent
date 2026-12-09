@@ -24,19 +24,19 @@ export function Navbar() {
   return (
     <>
       <nav className="fixed top-0 left-0 right-0 z-40 h-14 backdrop-blur-md bg-black/10 border-b border-border/50 shadow-sm">
-        <div className="flex items-center h-full px-4 gap-4">
-          <Link to="/" className="flex items-center gap-2 font-semibold text-foreground shrink-0">
+        <div className="flex h-full items-center gap-1 px-2 max-[360px]:gap-0 sm:gap-4 sm:px-4">
+          <Link to="/" aria-label="Workflow" className="flex items-center gap-2 font-semibold text-foreground shrink-0">
             <Workflow className="h-5 w-5 text-primary" />
-            <span>Workflow</span>
+            <span className="hidden sm:inline">Workflow</span>
           </Link>
 
-          <div className="flex items-center gap-1 ml-4">
+          <div className="flex items-center sm:ml-4 sm:gap-1">
             {NAV_ITEMS.map((item) => (
               <Link
                 key={item.path}
                 to={item.path}
                 className={cn(
-                  'px-3 py-1.5 text-sm rounded-md transition-colors',
+                  'px-1.5 py-1.5 text-sm sm:px-3 rounded-md transition-colors',
                   location.pathname === item.path
                     ? 'bg-secondary text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
@@ -66,6 +66,7 @@ export function Navbar() {
             variant="ghost"
             size="sm"
             className="text-muted-foreground gap-2"
+            aria-label="Buscar tasks e projetos"
             onClick={() => setCommandOpen(true)}
           >
             <Command className="h-4 w-4" />
@@ -76,19 +77,19 @@ export function Navbar() {
           </Button>
 
           {user ? (
-            <Avatar className="h-8 w-8">
-              <AvatarImage src={user.avatar_url} alt={user.login} />
+            <Avatar role="img" aria-label={user.login} className="h-8 w-8">
+              <AvatarImage src={user.avatar_url ?? undefined} alt="" />
               <AvatarFallback className="bg-primary/10 text-primary text-xs">
                 {user.login.charAt(0).toUpperCase()}
               </AvatarFallback>
             </Avatar>
           ) : (
-            <Link to="/login">
-              <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground">
+            <Button asChild variant="ghost" size="sm" className="gap-1.5 text-muted-foreground">
+              <Link to="/login">
                 <LogIn className="h-4 w-4" />
-                <span className="hidden sm:inline text-xs">Login</span>
-              </Button>
-            </Link>
+                <span className="sr-only text-xs sm:not-sr-only">Login</span>
+              </Link>
+            </Button>
           )}
         </div>
       </nav>

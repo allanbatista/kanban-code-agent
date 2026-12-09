@@ -1,4 +1,4 @@
-import { createBrowserRouter, Navigate } from 'react-router-dom';
+import { createBrowserRouter, Navigate, replace } from 'react-router-dom';
 import { App } from './App';
 import { KanbanBoard } from '@/components/kanban/KanbanBoard';
 import { LoginPage } from '@/components/auth/LoginPage';
@@ -12,7 +12,14 @@ export const router = createBrowserRouter([
     path: '/',
     element: <App />,
     children: [
-      { index: true, element: <KanbanBoard /> },
+      {
+        index: true,
+        element: <KanbanBoard />,
+        loader: ({ request }) => {
+          const token = new URL(request.url).searchParams.get('token');
+          return token ? replace('/login/callback#' + new URLSearchParams({ token })) : null;
+        },
+      },
       { path: 'projects', element: <ProjectsGrid /> },
       { path: 'projects/:id', element: <ProjectDetail /> },
       { path: 'settings', element: <SettingsLayout /> },
