@@ -8,10 +8,12 @@
 //   2. O turno faz um round-trip real de `post_message` pelo tool-callback UDS
 //      (KCA_TOOLS_SOCKET) antes de completar — exercita o caminho
 //      MCP-independent (POST /tool no listenToolServer do supervisor).
-// Variante em argv[2] (ou FAKE_CODEX_VARIANT): success (default) | interrupt.
+// Variante em argv[2] (ou FAKE_CODEX_VARIANT): success (default) | interrupt | read-attachment.
+import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { resolve } from 'node:path';
 
-const VARIANTS = new Set(['success', 'interrupt']);
+const VARIANTS = new Set(['success', 'interrupt', 'read-attachment']);
 const argVariant = process.argv[2];
 const variant = VARIANTS.has(argVariant) ? argVariant : process.env.FAKE_CODEX_VARIANT ?? 'success';
 
@@ -83,16 +85,28 @@ function callTool(socketPath, body) {
   });
 }
 
-async function runTurn() {
+function failTurn(message) {
+  emit({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_fake', status: 'failed', error: { message } } } });
+}
+
+async function runTurn({ cwd, input }) {
   if (variant === 'interrupt') return; // pendura ate o turn/interrupt do cliente.
   const socket = process.env.KCA_TOOLS_SOCKET;
   // Round-trip da tool ANTES do completed: o cliente derruba o tool-server assim
   // que o turno completa, entao aguardamos a resposta para nao perder o POST.
   if (socket) await callTool(socket, { name: 'post_message', params: { text: POST_TEXT } });
+  let output = DECISION;
+  if (variant === 'read-attachment') {
+    const prompt = input.map((item) => item.text).join('\n');
+    const ref = prompt.match(/ attachments=([^\s,]+)/)?.[1];
+    if (!ref) throw new Error('Referência do anexo ausente no prompt do agente');
+    const bytes = readFileSync(resolve(cwd, ref), 'utf8');
+    output = { status: 'completed', messages: [{ type: 'text', text: JSON.stringify({ ref, bytes }) }] };
+  }
   emit({
     jsonrpc: '2.0',
     method: 'turn/completed',
-    params: { turn: { id: 'turn_fake', status: 'completed', output: DECISION, usage: USAGE } },
+    params: { turn: { id: 'turn_fake', status: 'completed', output, usage: USAGE } },
   });
 }
 
@@ -132,14 +146,10 @@ function handle(message) {
         ? validateStrictSchema(message.params.outputSchema)
         : null;
       if (schemaError) {
-        emit({
-          jsonrpc: '2.0',
-          method: 'turn/completed',
-          params: { turn: { id: 'turn_fake', status: 'failed', error: { message: `400 invalid_json_schema: ${schemaError}` } } },
-        });
+        failTurn(`400 invalid_json_schema: ${schemaError}`);
         break;
       }
-      void runTurn();
+      void runTurn(message.params).catch((error) => failTurn(error.message));
       break;
     }
     case 'turn/interrupt':

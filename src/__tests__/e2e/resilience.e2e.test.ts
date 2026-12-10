@@ -95,6 +95,51 @@ describe('E2E: resilience / chaos (F8.T5)', () => {
       .toEqual(terminalIds.map(({ event_id }) => event_id));
   });
 
+  it('reabre o grupo da subtarefa em validação também no replay sem snapshot', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'res-validation-'));
+    const roles = [ag('Manager'), ag('Engineer')];
+    let delegated = false;
+    const runner: AgentRunner = {
+      async run(config) {
+        if (!delegated && basename(dirname(config.cwd)) === parent.taskId) {
+          delegated = true;
+          return { output: waitingDecision([{ waitId: 'oficina', mode: 'WAIT_ALL', taskIds: [child.taskId] }]), stats: STATS };
+        }
+        return { output: completedDecision(), stats: STATS };
+      },
+    };
+    const first = makeOrc(dir, runner, roles);
+    orcs.push(first);
+    const parent = first.createRootTask('Consolidar revisão', 'Manager');
+    const child = first.spawnSubtask(parent, 'Engineer', 'Inspecionar', 'Verifique o documento');
+    await waitForStatus(first, parent, 'REVIEW');
+    expect(child.status).toBe('COMPLETED');
+    const sql = testDatabaseUrl(dir);
+    const completed = queryTestDatabase<{ event_id: string }>(sql,
+      "SELECT event_id FROM swarm_events WHERE record->>'type' = 'TASK_COMPLETED' AND record->>'taskId' = $1", [child.taskId]);
+    expect(completed).toHaveLength(1);
+    const group = { waitId: 'oficina', mode: 'WAIT_ALL', taskIds: [child.taskId], processedEventIds: [completed[0].event_id] };
+    const groups = (orc: Orquestrator) => orc.tasks.get(parent.taskId)!.runs.flatMap((run) => run.waitGroups);
+    expect(groups(first)).toEqual([{ ...group, status: 'PROCESSED' }]);
+    const validation = first.buildAgentTools(parent, true).find((tool) => tool.name === 'request_subtask_validation')!;
+    await validation.execute({ taskId: child.taskId, message: 'Confirme o documento entregue' });
+    const checkWaiting = (orc: Orquestrator) => {
+      expect(orc.tasks.get(parent.taskId)?.status).toBe('REVIEW');
+      expect(orc.tasks.get(child.taskId)).toMatchObject({ status: 'WAITING', waitingReason: 'validation' });
+      expect(groups(orc)).toEqual([{ ...group, status: 'WAITING' }]);
+    };
+    checkWaiting(first);
+    first.shutdown();
+    const checkpoint = makeOrc(dir, runner, roles);
+    orcs.push(checkpoint);
+    checkWaiting(checkpoint);
+    checkpoint.shutdown();
+    expect(queryTestDatabase(sql, 'DELETE FROM swarm_snapshot RETURNING singleton')).toHaveLength(1);
+    const replay = makeOrc(dir, runner, roles);
+    orcs.push(replay);
+    checkWaiting(replay);
+  });
+
   it('desfaz evento, chat e conteúdo quando o PostgreSQL recusa o anexo', async () => {
     dir = mkdtempSync(join(tmpdir(), 'res-rollback-'));
     const runner: AgentRunner = { async run() { return { output: completedDecision(), stats: STATS }; } };

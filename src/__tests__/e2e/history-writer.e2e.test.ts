@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SwarmEvent } from '../../domain/events.js';
+import type { TaskChatMessage } from '../../domain/task.js';
 import { createTestDatabaseUrl, dropTestDatabase, queryTestDatabase } from '../_helpers/postgres.js';
 
 const source = fileURLToPath(new URL('../../../', import.meta.url));
@@ -39,7 +40,7 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function start(dir: string, command: 'server' | 'run' = 'server', stopAfter?: string, url = databaseUrl): Promise<Session> {
+  async function launch(dir: string, args: string[], url: string, options: { stopAfter?: string; codexBin?: string } = {}): Promise<Session> {
     mkdirSync(dir, { recursive: true });
     const cwd = mkdtempSync(join(scratch, 'cli-'));
     // Isola também o diretório padrão caso a CLI ignore --config.
@@ -51,10 +52,13 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     await new Promise<void>((resolve) => socket.close(() => resolve()));
     const config = join(cwd, 'target.json');
     writeFileSync(config, JSON.stringify({ dataDir: dir, port: address.port, databaseUrl: url }));
-    const args = command === 'server' ? ['server'] : ['run', 'Teste de concorrência'];
-    const child = spawn(process.execPath, ['--import', loader, '--import', preload, join(source, 'src/cli/index.ts'), ...args, '--config', config], {
+    const imports = options.codexBin ? ['--import', loader] : ['--import', loader, '--import', preload];
+    const agentEnv = options.codexBin
+      ? { SWARM_CODEX_BIN: options.codexBin, SWARM_ISOLATION: 'inproc', FAKE_CODEX_VARIANT: 'read-attachment' }
+      : { KCA_TEST_SOURCE: source, KCA_TEST_STOP_EVENT: options.stopAfter };
+    const child = spawn(process.execPath, [...imports, join(source, 'src/cli/index.ts'), ...args, '--config', config], {
       cwd,
-      env: { PATH: process.env.PATH, SWARM_HOST: '127.0.0.1', KCA_TEST_SOURCE: source, KCA_TEST_STOP_EVENT: stopAfter },
+      env: { PATH: process.env.PATH, SWARM_HOST: '127.0.0.1', ...agentEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const session: Session = {
@@ -64,6 +68,13 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     sessions.push(session);
     child.stdout.on('data', (chunk) => { session.output += chunk; });
     child.stderr.on('data', (chunk) => { session.output += chunk; });
+    return session;
+  }
+
+  async function start(dir: string, command: 'server' | 'run' = 'server', stopAfter?: string, url = databaseUrl): Promise<Session> {
+    const args = command === 'server' ? ['server'] : ['run', 'Teste de concorrência'];
+    const session = await launch(dir, args, url, { stopAfter });
+    const { child } = session;
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode !== null) { await session.exit; return session; }
@@ -240,6 +251,64 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     expect((await http(successor, '/api/tasks')).total).toBe(0);
     expect(history().at(-1)?.type).toBe('TASK_ARCHIVED');
     for (const [file, expected] of files) expect(readFileSync(file, 'utf8')).toBe(expected);
+  }, 30_000);
+
+  it('lê o anexo de run --attach no cwd do agente e aprova a mesma tarefa no servidor sucessor', async () => {
+    const setup = await start(join(scratch, 'settings'));
+    await http(setup, '/api/settings', 'PATCH', { agent: 'codex' });
+    await stop(setup);
+    const input = join(scratch, 'pedido.txt');
+    writeFileSync(input, 'pedido417');
+    const codexBin = join(scratch, 'codex');
+    const fixture = new URL('./fixtures/fake-codex-app-server.mjs', import.meta.url);
+    writeFileSync(codexBin, readFileSync(fixture), { mode: 0o700 });
+    const cli = await launch(join(scratch, 'run'), ['run', 'Ler o anexo', '--attach', input], databaseUrl, { codexBin });
+    await expect.poll(() => history().map((e) => e.type), { timeout: 10_000 }).toContain('TASK_REVIEW');
+    const reviews = history().filter((e) => e.type === 'TASK_REVIEW');
+    expect(reviews).toHaveLength(1);
+    const [review] = reviews;
+    const result = JSON.parse(review.messages![0].text!);
+    expect(result.bytes).toBe('pedido417');
+    await stop(cli);
+
+    const successor = await start(join(scratch, 'sucessor'));
+    const path = '/api/tasks/' + review.taskId;
+    const task = await http(successor, path);
+    expect(task).toMatchObject({ taskId: review.taskId, status: 'REVIEW', metadata: { runs: [{ runId: review.runId }] } });
+    const chat: TaskChatMessage[] = task.metadata.taskChat;
+    expect(chat).toContainEqual(expect.objectContaining({ role: 'assistant', text: review.messages![0].text }));
+    const attachments = chat.flatMap((message) => message.attachments ?? []);
+    expect(attachments).toHaveLength(1);
+    const [attachment] = attachments;
+    expect(attachment).toMatchObject({ id: expect.any(String), originalName: 'pedido.txt', path: result.ref, sizeBytes: 9 });
+    expect(result.ref).toBe(`.kanban/${task.taskId}/attachments/${attachment.id}_pedido.txt`);
+    expect(queryTestDatabase(databaseUrl, `SELECT metadata->>'id' AS id, path, encode(content, 'hex') AS bytes
+      FROM swarm_files WHERE kind = 'attachment' AND task_id = $1`, [task.taskId]))
+      .toEqual([{ id: attachment.id, path: attachment.path, bytes: Buffer.from('pedido417').toString('hex') }]);
+    expect((await http(successor, path + '/approve', 'POST')).status).toBe('COMPLETED');
+    expect(history().filter((e) => e.type === 'TASK_COMPLETED' && e.taskId === task.taskId)).toHaveLength(1);
+  }, 30_000);
+
+  it('mantém a tarefa sem vínculo após excluir seu projeto e reiniciar o servidor', async () => {
+    const writer = await start(join(scratch, 'projetos'));
+    const project = await http(writer, '/api/projects', 'POST', { name: 'Oficina', slug: 'oficina' });
+    const projectPath = '/api/projects/' + project.slug;
+    const task = await http(writer, '/api/tasks', 'POST', { message: 'Pedido da oficina', projectIds: [project.slug] });
+    const taskPath = '/api/tasks/' + task.taskId;
+    expect((await http(writer, taskPath)).projectIds).toEqual([project.slug]);
+    const cursor = history().at(-1)!.seq;
+    expect((await fetch(writer.url + projectPath, { method: 'DELETE' })).status).toBe(204);
+    await stop(writer);
+
+    const successor = await start(join(scratch, 'sucessor'));
+    expect((await fetch(successor.url + projectPath)).status).toBe(404);
+    expect(await http(successor, taskPath)).toMatchObject({ taskId: task.taskId, projectIds: [] });
+    const transactions = queryTestDatabase(databaseUrl, `SELECT jsonb_agg(record ORDER BY seq) AS events
+      FROM swarm_events WHERE seq > $1 GROUP BY xmin::text`, [cursor]);
+    expect(transactions).toMatchObject([{ events: [
+      { type: 'TASK_PROJECT_LINKED', taskId: task.taskId, payload: { projectIds: [] } },
+      { type: 'PROJECT_DELETED', payload: { slug: project.slug } },
+    ] }]);
   }, 30_000);
 
   it('registra cada cancelamento e aprovação após reabrir, uma vez por transição', async () => {
