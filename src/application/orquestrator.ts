@@ -1002,8 +1002,6 @@ export class Orquestrator extends EventEmitter {
         task: root,
         payload: { taskId: root.taskId, archivedTaskIds: familyIds, status },
       });
-      for (const id of familyIds) this.tasks.delete(id);
-      this.rootTaskIds = this.rootTaskIds.filter((id) => id !== root.taskId);
       archivedRootIds.push(root.taskId);
       for (const { task, branch } of family) {
         this.cleanupTaskGit(task, branch);
@@ -1112,18 +1110,15 @@ export class Orquestrator extends EventEmitter {
     if (!text) throw new Error('Mensagem de validação vazia');
 
     this.dequeue(subtask.taskId);
-    this.appendCreatorMessage(subtask, text);
+    const feedback = subtask.appendChat('user', 'text', text);
     subtask.evaluationVerdict = undefined;
     // Parent-driven re-validation may reopen an already-completed subtask.
     subtask.setStatus(TASK_STATUS.WAITING, { force: true, waitingReason: 'validation', failureReason: undefined });
     subtask.activeRunId = undefined;
-    this.reopenWaitGroupsForSubtask(parentTask, subtask.taskId);
-
-
-    this.recordEvent(SWARM_EVENT_TYPE.TASK_WAITING, {
-      task: subtask,
-      payload: { waitingReason: 'validation', validatorTaskId: parentTask.taskId },
-    });
+    this.recordEvents([
+      { type: SWARM_EVENT_TYPE.MESSAGE_APPENDED, task: subtask, messages: [feedback] },
+      { type: SWARM_EVENT_TYPE.TASK_WAITING, task: subtask, payload: { waitingReason: 'validation', validatorTaskId: parentTask.taskId } },
+    ]);
     this.scheduler.rebuildWaitIndex(this.tasks);
     this.persist();
     this.emit('state:changed');
@@ -3418,6 +3413,22 @@ export class Orquestrator extends EventEmitter {
     }
   }
 
+  private applyFamilyEvent(event: SwarmEvent): void {
+    if (!event.taskId) return;
+    if (event.type === SWARM_EVENT_TYPE.TASK_ARCHIVED) {
+      const family = (event.payload?.archivedTaskIds as string[] | undefined) ?? [event.taskId];
+      for (const id of family) {
+        this.tasks.delete(id);
+        this.taskHistory.forget(id);
+      }
+      this.rootTaskIds = this.rootTaskIds.filter((id) => id !== event.taskId);
+    }
+    if (event.type === SWARM_EVENT_TYPE.TASK_WAITING && typeof event.payload?.validatorTaskId === 'string') {
+      const parent = this.tasks.get(event.payload.validatorTaskId);
+      if (parent) this.reopenWaitGroupsForSubtask(parent, event.taskId);
+    }
+  }
+
   private replayTaskEvents(events: EventRecord[]): void {
     for (const event of events) {
       const maybeTask = event.payload?.task as SerializedTask | undefined;
@@ -3437,19 +3448,10 @@ export class Orquestrator extends EventEmitter {
           this.rootTaskIds.push(task.taskId);
         }
       }
-      if (event.taskId) {
+      this.applyFamilyEvent(event);
+      if (event.taskId && event.taskChange) {
         const task = this.tasks.get(event.taskId);
-        if (!task) continue;
-        if (event.type === SWARM_EVENT_TYPE.TASK_ARCHIVED) {
-          const family = (event.payload?.archivedTaskIds as string[] | undefined) ?? [task.taskId];
-          for (const id of family) {
-            this.tasks.delete(id);
-          }
-          this.rootTaskIds = this.rootTaskIds.filter((id) => id !== task.taskId);
-          continue;
-        }
-
-        if (event.taskChange) applyTaskChange(task, event.taskChange);
+        if (task) applyTaskChange(task, event.taskChange);
       }
     }
   }
@@ -3566,6 +3568,8 @@ export class Orquestrator extends EventEmitter {
 
   private recordEvents(inputs: EventInput[], effects: TaskEffect[] = []): SwarmEvent[] {
     this.assertWriter();
+    // A última ocorrência de cada tarefa leva sua projeção final no lote atômico.
+    const lastInput = new Map(inputs.map((input) => [input.task, input]));
     const writes = inputs.map((input, index) => {
       const { type, task } = input;
       const event: SwarmEvent = {
@@ -3582,7 +3586,8 @@ export class Orquestrator extends EventEmitter {
         payload: input.payload ? structuredClone(input.payload) : undefined,
       };
       const created = type === SWARM_EVENT_TYPE.TASK_CREATED || type === SWARM_EVENT_TYPE.SUBTASK_CREATED;
-      return { event, update: task ? this.taskHistory.prepare(task, created) : undefined };
+      const update = task && lastInput.get(task) === input ? this.taskHistory.prepare(task, created) : undefined;
+      return { event, update };
     });
     try {
       const records = writes.map(({ event, update }) => ({ ...event, taskChange: update?.change }));
@@ -3595,9 +3600,7 @@ export class Orquestrator extends EventEmitter {
     this.events.push(...events);
     for (const { event, update } of writes) {
       update?.commit();
-      if (event.type === SWARM_EVENT_TYPE.TASK_ARCHIVED) {
-        for (const id of (event.payload?.archivedTaskIds as string[])) this.taskHistory.forget(id);
-      }
+      this.applyFamilyEvent(event);
     }
     for (const event of events) {
       console.log(formatSwarmEvent(event));

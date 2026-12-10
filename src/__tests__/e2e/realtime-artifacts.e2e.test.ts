@@ -1,5 +1,6 @@
 import { createTestPersistence, removeTestInstallation, testDatabaseUrl, waitForStatus } from '../_helpers/orquestrator-fixture.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { on } from 'node:events';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -71,6 +72,24 @@ async function sseReplay(baseUrl: string, cursor: number, taskId?: string): Prom
     return Array.from(frames.matchAll(/^id: (\d+)$/gm), ([, id]) => Number(id));
   } finally {
     await stream.cancel();
+  }
+}
+
+async function archiveFrame(url: string, action: (socket: WebSocket) => void | Promise<void>) {
+  const socket = new WebSocket(url);
+  const messages = on(socket, 'message', { signal: AbortSignal.timeout(4000) });
+  try {
+    const initial = await messages.next();
+    expect(JSON.parse(String(initial.value[0].data)).type).toBe('state');
+    await action(socket);
+    for await (const [message] of messages) {
+      const frame = JSON.parse(String(message.data));
+      if (frame.event?.type === 'TASK_ARCHIVED') return frame;
+    }
+    throw new Error('O WebSocket encerrou antes do arquivamento');
+  } finally {
+    await messages.return?.();
+    socket.close();
   }
 }
 
@@ -232,8 +251,19 @@ describe('E2E: realtime catch-up + artifacts + attachments', () => {
       expect(await sseReplay(baseUrl, cursor, id)).toEqual(expected);
     }
     await json('/api/tasks/' + root.taskId, 'DELETE');
-    expect((await json('/api/tasks/archive', 'POST', { status: 'CANCELLED' })).archived).toEqual([root.taskId]);
+    const beforeArchive = orquestrator.latestSeq;
+    const live = await archiveFrame(wsUrl, async () => {
+      expect((await json('/api/tasks/archive', 'POST', { status: 'CANCELLED' })).archived).toEqual([root.taskId]);
+    });
+    expect(live.event).toMatchObject({
+      seq: beforeArchive + 1, taskId: root.taskId, payload: { archivedTaskIds: [root.taskId, child.taskId] },
+    });
+    expect(live).not.toHaveProperty('task');
     await restart();
+    const replay = await archiveFrame(wsUrl, (socket) => {
+      socket.send(JSON.stringify({ type: 'subscribe', sinceSeq: beforeArchive, taskId: root.taskId }));
+    });
+    expect(replay).toEqual(live);
     expect((await json('/api/tasks')).tasks.map(({ taskId }: { taskId: string }) => taskId)).toEqual([other.taskId]);
     for (const id of [root.taskId, child.taskId]) await json('/api/tasks/' + id, 'GET', undefined, 404);
     expect((await json('/api/report/summary')).totalTasks).toBe(1);
