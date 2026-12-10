@@ -3,7 +3,7 @@ import type { Task } from '../domain/task.js';
 import type { SwarmEvent } from '../domain/events.js';
 import type { Orquestrator } from './orquestrator.js';
 import { buildPrompt } from './prompt-builder.js';
-import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-file-store.js';
+import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-store.js';
 import type { AgentClient } from './agent-client.js';
 
 /**

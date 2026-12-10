@@ -2,7 +2,7 @@ import type { Agent } from '../domain/agent.js';
 import type { Task } from '../domain/task.js';
 import type { SwarmEvent } from '../domain/events.js';
 import type { Orquestrator } from './orquestrator.js';
-import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-file-store.js';
+import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-store.js';
 import type { AgentRunConfig, AgentRunResult } from './pi-client.js';
 
 /** Continuidade opcional passada entre runs (scope/progresso/env). */

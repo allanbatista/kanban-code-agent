@@ -15,7 +15,6 @@ import { registerTaskRoutes } from './routes/tasks.js';
 import { registerAgentRoutes } from './routes/agents.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerSettingsRoutes } from './routes/settings.js';
-import { SettingsStore } from '../persistence/settings-store.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerReportRoutes } from './routes/reports.js';
 import { registerAuthRoutes } from './routes/auth.js';
@@ -89,6 +88,11 @@ export function createServer(
   // --- Middleware ---
 
   fastify.addHook('onRequest', requestLogger(logger.child('http')));
+  fastify.addHook('onRequest', async (_request, reply) => {
+    if (orquestrator.storageFailure) {
+      return reply.status(503).send({ error: orquestrator.storageFailure.message });
+    }
+  });
 
   // Opt-in bearer auth (F8.T2): active only when SWARM_AUTH_TOKEN is set.
   const authHook = makeAuthHook(process.env.SWARM_AUTH_TOKEN);
@@ -130,9 +134,7 @@ export function createServer(
   registerTaskRoutes(fastify, orquestrator);
   registerAgentRoutes(fastify, orquestrator);
   registerProjectRoutes(fastify, orquestrator);
-  // Store file-backed no mesmo settings.json que a factory usa no resolver.
-  const settingsStore = new SettingsStore(orquestrator.sandbox.getBaseDir());
-  registerSettingsRoutes(fastify, { settingsStore, orquestrator });
+  registerSettingsRoutes(fastify, { settingsStore: orquestrator.settingsStore, orquestrator });
   registerEventRoutes(fastify, orquestrator);
   registerReportRoutes(fastify, orquestrator);
 

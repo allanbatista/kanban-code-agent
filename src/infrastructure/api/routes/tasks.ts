@@ -1,3 +1,4 @@
+import { artifactContentType, extensionOf } from '../../../domain/artifact.js';
 import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import { ReviewConflictError, type Orquestrator } from '../../../application/orquestrator.js';
@@ -65,26 +66,6 @@ const attachmentBody = z.object({
   message: z.string().max(10000).optional(),
 });
 
-// Inline-safe content types for agent-authored artifacts. HTML/SVG/XML are
-// deliberately EXCLUDED — serving them inline from the same origin is stored
-// XSS; they fall through to octet-stream + attachment disposition below.
-const CONTENT_TYPES: Record<string, string> = {
-  markdown: 'text/markdown; charset=utf-8',
-  md: 'text/markdown; charset=utf-8',
-  mdx: 'text/markdown; charset=utf-8',
-  json: 'application/json; charset=utf-8',
-  text: 'text/plain; charset=utf-8',
-  txt: 'text/plain; charset=utf-8',
-  csv: 'text/csv; charset=utf-8',
-  pdf: 'application/pdf',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  avif: 'image/avif',
-};
-
 const EDITABLE_ARTIFACT_TYPES = new Set([
   'c',
   'cpp',
@@ -146,15 +127,6 @@ function toTaskResponse(task: Task, orquestrator: Orquestrator) {
     createdAt: task.metrics.startedAt ?? null,
     updatedAt: task.metrics.finishedAt ?? null,
   };
-}
-
-function extensionOf(fileName: string): string {
-  const index = fileName.lastIndexOf('.');
-  return index >= 0 ? fileName.slice(index + 1).toLowerCase() : '';
-}
-
-function artifactContentType(fileType: string | undefined, fileName: string): string | undefined {
-  return CONTENT_TYPES[(fileType ?? '').toLowerCase()] ?? CONTENT_TYPES[extensionOf(fileName)];
 }
 
 function isEditableArtifact(fileType: string | undefined, fileName: string): boolean {
@@ -437,17 +409,11 @@ export function registerTaskRoutes(
     if (!task) {
       return reply.status(404).send({ error: 'Task not found' });
     }
-    let content: Buffer | null;
-    try {
-      content = orquestrator.taskFileStore.readArtifact(params.data.taskId, params.data.fileName);
-    } catch {
-      // PathSandbox rejected the resolved path (traversal attempt).
-      return reply.status(403).send({ error: 'Forbidden path' });
-    }
+    const content = orquestrator.taskStore.readArtifact(params.data.taskId, params.data.fileName);
     if (!content) {
       return reply.status(404).send({ error: 'Artifact not found' });
     }
-    const artifact = task.artifacts.find((a) => a.path.endsWith(`/${params.data.fileName}`) || a.path.endsWith(params.data.fileName));
+    const artifact = task.artifacts.find((a) => a.path.endsWith(`/${params.data.fileName}`));
     const safeType = artifactContentType(artifact?.fileType, params.data.fileName);
     // Inline only known-safe renderable types; everything else is a
     // forced download. Hardening headers prevent MIME-sniffing + active content.
@@ -474,7 +440,7 @@ export function registerTaskRoutes(
     if (!task) {
       return reply.status(404).send({ error: 'Task not found' });
     }
-    const artifact = task.artifacts.find((a) => a.path.endsWith(`/${params.data.fileName}`) || a.path.endsWith(params.data.fileName));
+    const artifact = task.artifacts.find((a) => a.path.endsWith(`/${params.data.fileName}`));
     if (!artifact) {
       return reply.status(404).send({ error: 'Artifact not found' });
     }
@@ -516,8 +482,7 @@ export function registerTaskRoutes(
       return reply.status(404).send({ error: 'Task not found' });
     }
 
-    const chat = orquestrator.taskFileStore.loadChat(params.data.taskId);
-    return { chat };
+    return { chat: task.chat };
   });
 
   // DELETE /api/tasks/:taskId — cancel task

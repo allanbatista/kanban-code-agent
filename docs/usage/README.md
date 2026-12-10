@@ -2,33 +2,76 @@
 
 Sistema de orquestração multi-agent com interface web kanban.
 
-## Instalação
+## Desenvolvimento com Docker Compose
+
+Com Docker e Compose 2.24 ou superior, execute na raiz do checkout.
 
 ```bash
-pnpm install
-pnpm build
+docker compose up --build --detach --wait
+curl --fail http://127.0.0.1:35000/health
 ```
 
-Requer Node.js 22+.
+Abra `http://127.0.0.1:35000`, clique em **Nova task**, preencha **Mensagem** e escolha **Criar**. O cartão aparece no Inbox como pendente. O quadro e essa operação funcionam com as configurações locais incluídas. Para executar um agente, configure o provedor em **Settings → Providers**.
+
+A composição publica HTTP e PostgreSQL em `127.0.0.1`. As portas padrão são `35000` e `5432`. Para escolher outras, defina `SWARM_PORT` e `POSTGRES_PORT` no shell ou em um `.env` opcional. O endereço do quadro usa o valor de `SWARM_PORT`.
+
+O volume `postgres-data` guarda o banco e `runtime-data` guarda o ambiente de trabalho dos agentes. Para encerrar e retomar com os mesmos dados, use o mesmo projeto do Compose em ambos os comandos.
+
+```bash
+docker compose down
+docker compose up --detach --wait
+```
+
+Para conferir a criação da tarefa no PostgreSQL, abra o cliente SQL da composição e consulte o histórico.
+
+```bash
+docker compose exec postgres psql -U kanban -d kanban
+```
+
+```sql
+SELECT seq, event_id, record->>'taskId' AS task_id
+FROM swarm_events
+WHERE record->>'type' = 'TASK_CREATED'
+ORDER BY seq;
+```
+
+Um banco novo abre com o quadro vazio e as configurações padrão. Os arquivos das instalações anteriores permanecem no diretório de origem.
+
+## Instalação para execução no host
+
+Use Node.js 24, pnpm 10 e PostgreSQL 17 ou superior. No checkout, instale as dependências, compile a aplicação e inicie o banco da composição para usar a CLI no host.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --dir web install --frozen-lockfile
+pnpm build
+docker compose up --detach --wait postgres
+export SWARM_DATABASE_URL="postgresql://kanban:kanban@$(docker compose port postgres 5432)/kanban"
+```
+
+Se o servidor da composição já estiver ativo, use `docker compose stop kanban` antes de executar a CLI do host para a mesma instalação. Para usar outro PostgreSQL, defina a URI de conexão em `SWARM_DATABASE_URL` ou em `database_url` no `swarm.yml`. A variável de ambiente tem prioridade sobre o arquivo.
+
+## Testes no GitHub Actions
+
+O workflow **Testes** verifica o backend com PostgreSQL, a interface e o fluxo do quadro em Chrome Headless Shell. Ele roda em push na `master` e nos PRs prontos quando são abertos, reabertos, promovidos a prontos ou recebem novos commits. O título da execução identifica o evento e o SHA testado. Cada execução cria seu próprio ambiente de banco.
 
 ## Modos de Execução
 
 ### Modo Servidor (API + UI)
 
-Inicia o servidor HTTP com API REST, WebSocket e interface web:
+Na raiz do checkout, inicie a API HTTP, o WebSocket e a interface web.
 
 ```bash
 pnpm start:server
-# ou
-pnpm start -- server
 ```
 
-Acesse `http://localhost:3000` para a interface web.
+Acesse `http://127.0.0.1:35000` para a interface web na porta padrão.
 
 Variáveis de ambiente (servidor):
 - `SWARM_PORT` — porta do servidor (default: 35000)
 - `SWARM_HOST` — host de bind (default: `::`, dual-stack IPv4/IPv6)
-- `SWARM_DATA_DIR` — diretório de dados (default: `~/.kca`)
+- `SWARM_DATABASE_URL` — conexão ao PostgreSQL do estado durável
+- `SWARM_DATA_DIR` — diretório local de execução dos agentes, Git e autenticação nativa (padrão `~/.kca`)
 - `SWARM_LOG_LEVEL` — nível de log (default: `info`)
 - `SWARM_RUN_TIMEOUT_MS` — timeout por run (default: 300000)
 - `SWARM_MAX_CONCURRENT_RUNS` — limite de runs simultâneas (default: 4)
@@ -52,22 +95,20 @@ Isolamento Docker (só quando `SWARM_ISOLATION=docker`):
 Agents / Codex (opcionais):
 - `SWARM_CODEX_BIN` — binário do `codex app-server` (default: `codex`; em Docker, o codex do bundle montado)
 - `SWARM_CODEX_MODEL` — modelo único usado pelo agent Codex (default: `gpt-5-codex`; o alias fast/balanced/deep é ignorado para Codex)
-- `CODEX_HOME` — diretório de auth/config do Codex; o Master resolve para `<dataDir>/.swarm/auth/codex/` e monta o mesmo dir em todo container
+- `CODEX_HOME` — diretório nativo de login e configuração que o servidor fornece ao processo do Codex. No host fica em `<SWARM_DATA_DIR>/.swarm/auth/codex/`.
 - `DEEPSEEK_API_KEY` — key do provider deepseek do Pi (settings tem prioridade, com fallback para esta envvar)
 
 Credenciais Git:
 - `CREDENTIALS_DIRECTORY` ou `SWARM_GIT_TOKEN` — token Git usado via `GIT_ASKPASS`, sem gravar o token em `.swarm`
 
-Os comandos `server` e `run` mantêm um bloqueio exclusivo no diretório de dados durante a execução. Para executar instâncias simultâneas, escolha um `SWARM_DATA_DIR` por instância. Ao encerrar ou interromper o processo, o sistema operacional libera o bloqueio. O próximo processo recupera o histórico a partir do último snapshot. Se eventos incompatíveis de escritores antigos reutilizaram uma identidade, a inicialização informa os registros em conflito e preserva os dados para reconciliação.
+Os comandos `server` e `run` mantêm um escritor exclusivo por schema no banco. O segundo processo encerra com erro se tentar assumir a mesma instalação. Após o término do primeiro, o sucessor recupera os eventos confirmados. Instalações independentes podem usar bancos ou schemas distintos.
 
 ### Modo Runner (CLI)
 
-Executa uma única task e imprime o sumário:
+Envie uma tarefa pela CLI. Quando o agente conclui o trabalho e a tarefa precisa de aprovação, a CLI registra `TASK_REVIEW`. Depois que ela encerrar, inicie `pnpm start:server` apontando para a mesma instalação. O cartão na coluna **Revisão** exibe o resultado no chat e permite aprovar a entrega.
 
 ```bash
-pnpm start:run -- "Título da task"
-# ou
-pnpm start -- run "Título da task"
+pnpm start:run "Título da task"
 ```
 
 Opcões:
@@ -79,8 +120,8 @@ Opcões:
 ### Modo Dev (TSX)
 
 ```bash
-pnpm dev -- server
-pnpm dev -- run "Task title"
+pnpm dev server
+pnpm dev run "Título da task"
 ```
 
 ## Agents (Pi e Codex)
@@ -94,7 +135,7 @@ Duas implementações de agent rodam em paralelo em tasks diferentes:
 Seleção:
 
 - **Default global** — Settings → Providers → "Agent default" (`Pi`|`Codex`),
-  persistido em `.swarm/settings.json` (0600) e usado por tasks que não
+  persistido no PostgreSQL e usado por tasks que não
   especificam agent.
 - **Override por task** — o dialog "Nova Tarefa" tem um seletor de `Agent`;
   a task carrega `runtimeConfig.agent` e faz round-trip em snapshot/replay.
@@ -129,11 +170,9 @@ workers apenas montam o auth e nunca iniciam login.
 ## Isolamento Docker
 
 `SWARM_ISOLATION=docker` **substitui** o antigo modo systemd. O worker roda em
-um container efêmero (`docker run -d --rm --init --name kca-<taskId>-<runId>`):
+um container efêmero com nome próprio por instalação e run.
 
-- **Mounts** — `<dataDir>` em `/kca/data`, o app dir read-only em `/kca/app`,
-  e o worker bundle read-only em `/kca/bin`. O `CODEX_HOME` compartilhado é
-  montado (via `<dataDir>`) para reusar o auth.
+- **Mounts** — o diretório operacional da instalação em `/kca/data` e no caminho absoluto do host exigido pelo Git, a aplicação em `/kca/app` e o bundle do worker em `/kca/bin`. O worker recebe o `CODEX_HOME` nativo em `/kca/codex-home`.
 - **Limites** — `-m <SWARM_WORKER_MEMORY_MAX>`, `--cpus` (de
   `SWARM_WORKER_CPU_QUOTA`, ex.: `200%` → `2`), `--stop-timeout 5`.
 - **Tradução de paths** — os paths de socket/CODEX_HOME passados ao worker são
@@ -146,8 +185,7 @@ um container efêmero (`docker run -d --rm --init --name kca-<taskId>-<runId>`):
   bundle é single-file (esbuild) e roda em qualquer imagem glibc (devcontainers
   padrão são Debian). Aponte `SWARM_WORKER_BUNDLE_DIR` para esse diretório.
 
-Rodar `SWARM_ISOLATION=docker` **de dentro do container deployado** exige montar
-o Docker socket do host — ver `docker-compose.yml`.
+O Compose de desenvolvimento executa os agentes em `inproc` por padrão. Para usar o worker Docker, execute o servidor no host com o Docker e o bundle do worker disponíveis.
 
 ## Devcontainer por projeto
 
@@ -181,7 +219,7 @@ URL state: `?task=<id>&tab=<chat|prompt|workflow>`
 
 ## API REST
 
-Base URL: `http://localhost:3000`
+A API HTTP usa `http://127.0.0.1:35000` por padrão no host e no Compose local.
 
 ### Tasks
 ```
@@ -196,7 +234,7 @@ DELETE /api/tasks/:taskId      Cancelar task
 ```
 
 Tasks aceitam `projectIds` para vincular 0, 1 ou N projetos. Tasks vinculadas a
-projeto com `gitUrl` rodam em `.swarm/tasks/<taskId>/workspace/<slug>/`.
+projeto com `gitUrl` recebem o checkout em `<SWARM_DATA_DIR>/.swarm-runtime/<installationId>/tasks/<taskId>/workspace/<slug>/`.
 
 ### Agents
 ```
@@ -249,7 +287,7 @@ GET    /api/events/:taskId     Stream filtrado por task
 
 ### WebSocket
 ```
-ws://localhost:3000/ws
+ws://127.0.0.1:35000/ws
 ```
 
 Mensagens:
@@ -259,36 +297,15 @@ Mensagens:
 
 ## Estrutura de Dados
 
-```
-.swarm/
-├── events/
-│   └── current.jsonl     # Event log append-only
-├── state.snapshot.json    # Snapshot do estado
-├── logs/
-│   ├── orchestrator.jsonl # Logs do orquestrador
-│   └── audit.jsonl        # Trilha de auditoria
-├── projects/
-│   └── {slug}/
-│       ├── project.json   # Configuração do projeto
-│       └── repo.git/      # Mirror Git compartilhado
-└── tasks/
-    └── {taskId}/
-        ├── task.yml       # Estado da task
-        ├── chat.jsonl     # Histórico de chat
-        ├── session.jsonl  # Sessão Pi
-        ├── artifacts.yaml # Artefatos
-        ├── attachments/   # Anexos
-        ├── artifacts/     # Artefatos gerados
-        └── workspace/     # CWD isolado da execução
-```
+O PostgreSQL guarda os eventos de tarefas e projetos, a projeção do quadro, o histórico de chat e runs, as configurações, o contexto de retomada e os bytes de anexos e artefatos. Os agentes recebem cópias dos arquivos em `.kanban/<taskId>/` dentro do diretório do run. Mirrors e checkouts Git ficam sob `<SWARM_DATA_DIR>/.swarm-runtime/<installationId>/`. O arquivo `auth.json` de login do Codex permanece no `CODEX_HOME` nativo.
 
 ## Configuração via Arquivo
 
 Crie `swarm.yml` na raiz do projeto:
 
 ```yaml
-port: 3000
-dataDir: ~/.kca
+port: 35000
+database_url: postgresql://kanban:kanban@127.0.0.1:5432/kanban
 logLevel: info
 runTimeoutMs: 300000
 maxConcurrentRuns: 4

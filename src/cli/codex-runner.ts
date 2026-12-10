@@ -397,6 +397,7 @@ class CodexSession extends JsonRpcStdioSession {
   ) {
     super();
     const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome };
+    delete env.SWARM_DATABASE_URL;
     if (toolsSocket) env.KCA_TOOLS_SOCKET = toolsSocket;
     const child = spawnImpl(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], env });
     this.bindChild(child);

@@ -15,7 +15,7 @@ import {
   toolsSocketPath,
 } from '../../infrastructure/process/worker-supervisor.js';
 import { resolveDevcontainerImage } from '../../infrastructure/containers/devcontainer.js';
-import { createDeps, createPiClient, createPiClientWithRunner } from '../_helpers/orquestrator-fixture.js';
+import { createDeps, createPiClient, createPiClientWithRunner, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { buildOrquestrator } from '../_helpers/orquestrator-fixture.js';
 import { completedDecision, testAgent, throwingRunner, waitingDecision } from '../_helpers/mock-agent.js';
 import { createWorkerServer, listenWorkerServer, type WorkerServer } from '../../worker/server.js';
@@ -210,6 +210,7 @@ describe('WorkerSupervisor', () => {
     // Worker e tool-callback compartilham o mesmo dir do run.
     expect(dirname(worker)).toBe(runSocketDir('task_1', 'run_1'));
     expect(dirname(tools)).toBe(runSocketDir('task_1', 'run_1'));
+    expect(workerSocketPath('task_1', 'run_1', 'instalacao-a')).not.toBe(workerSocketPath('task_1', 'run_1', 'instalacao-b'));
     // O docker run monta o dir do socket (curto) em /kca/sock, não sob /kca/data.
     const args = supervisor.buildDockerRunArgs(worker, 'kca-long');
     expect(args).toContain(`${dirname(worker)}:/kca/sock`);
@@ -249,13 +250,14 @@ describe('WorkerSupervisor', () => {
     const workers: WorkerServer[] = [];
     const stopped: string[] = [];
     const piClient = createPiClient([]);
-    const { orquestrator, dir, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
+    const { orquestrator, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
     try {
       const task = orquestrator.createRootTask('rodar', 'agent-tester');
       const supervisor = new WorkerSupervisor(piClient, {
         mode: 'docker',
         runTimeoutMs: 1000,
-        dataDir: dir,
+        dataDir: orquestrator.workspace.directory,
+        installationId: basename(orquestrator.workspace.directory),
         startWorker: async (socketPath) => {
           const worker = createWorkerServer({
             async run(input) {
@@ -279,7 +281,7 @@ describe('WorkerSupervisor', () => {
 
       expect(result.output).toContain('"completed"');
       expect(task.chat.some((message) => message.text === 'worker externo rodando')).toBe(true);
-      expect(stopped[0]).toMatch(/^kca-task_1-run(_1)?$/);
+      expect(stopped[0]).toMatch(new RegExp('^kca-' + basename(orquestrator.workspace.directory) + '-task_1-run(_1)?$'));
     } finally {
       closeWorkers(workers);
       orquestrator.shutdown();
@@ -294,12 +296,14 @@ describe('WorkerSupervisor', () => {
     const calls: Record<string, number> = {};
     const stats = { tokens: { input: 1, output: 1, total: 2 }, cost: 0 };
     const piClient = createPiClientWithRunner(throwingRunner(new Error('inproc runner usado indevidamente')));
-    const { orquestrator: unusedOrquestrator, dir, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
-    unusedOrquestrator.shutdown();
+    const dir = mkdtempSync(join(tmpdir(), 'sup-parent-'));
+    const deps = createDeps(dir, piClient);
+    const namespace = deps.database.installationId;
     const supervisor = new WorkerSupervisor(piClient, {
       mode: 'docker',
       runTimeoutMs: 1000,
-      dataDir: dir,
+      dataDir: deps.workspace.directory,
+      installationId: namespace,
       startWorker: async (socketPath, containerName) => {
         startedUnits.push(containerName);
         const worker = createWorkerServer({
@@ -337,7 +341,7 @@ describe('WorkerSupervisor', () => {
       },
     });
     const orquestrator = new Orquestrator(
-      { ...createDeps(dir, piClient), workerSupervisor: supervisor },
+      { ...deps, workerSupervisor: supervisor },
       { isolation: 'docker' },
     );
 
@@ -348,14 +352,14 @@ describe('WorkerSupervisor', () => {
 
       const subtaskIds = orquestrator.getSubtasks(root).map((task) => task.taskId);
       expect(subtaskIds).toEqual(['task_2', 'task_3']);
-      expect(startedUnits.filter((unit) => unit.startsWith('kca-task_1-'))).toHaveLength(2);
-      expect(startedUnits.some((unit) => unit.startsWith('kca-task_2-'))).toBe(true);
-      expect(startedUnits.some((unit) => unit.startsWith('kca-task_3-'))).toBe(true);
+      expect(startedUnits.filter((unit) => unit.startsWith('kca-' + namespace + '-task_1-'))).toHaveLength(2);
+      expect(startedUnits.some((unit) => unit.startsWith('kca-' + namespace + '-task_2-'))).toBe(true);
+      expect(startedUnits.some((unit) => unit.startsWith('kca-' + namespace + '-task_3-'))).toBe(true);
       expect(stoppedUnits).toEqual(startedUnits);
     } finally {
       closeWorkers(workers);
       orquestrator.shutdown();
-      cleanup();
+      removeTestInstallation(dir);
     }
   });
 
@@ -368,7 +372,7 @@ describe('WorkerSupervisor', () => {
       // O socket UDS vive num dir curto sob /tmp (limite sun_path ~108 chars);
       // o dataDir pode ser longo sem quebrar o bind.
       const dataDir = mkdtempSync(join(tmpdir(), 'kca-docker-'));
-      const socketPath = workerSocketPath('task_s', 'run');
+      const socketPath = workerSocketPath('task_s', 'run', basename(dataDir));
       const containerName = `kca-smoke-${process.pid}`;
       mkdirSync(dirname(socketPath), { recursive: true });
       const supervisor = new WorkerSupervisor(createPiClient([]), {
@@ -396,6 +400,7 @@ describe('WorkerSupervisor', () => {
         expect(JSON.parse(health?.body ?? '{}')).toEqual({ ok: true });
       } finally {
         supervisor.stopDockerWorker(containerName);
+        rmSync(dirname(socketPath), { recursive: true, force: true });
         rmSync(dataDir, { recursive: true, force: true });
       }
     },

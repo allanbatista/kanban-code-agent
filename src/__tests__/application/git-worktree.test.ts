@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -7,7 +7,7 @@ import { Orquestrator } from '../../application/orquestrator.js';
 import type { AgentRunConfig, AgentRunResult, AgentRunner } from '../../application/pi-client.js';
 import { SWARM_EVENT_TYPE, TASK_STATUS } from '../../domain/types.js';
 import { completedDecision, waitingDecision } from '../_helpers/mock-agent.js';
-import { createDeps, createPiClientWithRunner, getEvents } from '../_helpers/orquestrator-fixture.js';
+import { createDeps, createPiClientWithRunner, getEvents, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8' }).trim();
@@ -20,7 +20,7 @@ describe('project git worktree', () => {
   afterEach(() => {
     orc?.shutdown();
     orc = undefined;
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (dir) removeTestInstallation(dir);
     dir = '';
   });
 
@@ -52,7 +52,7 @@ describe('project git worktree', () => {
     await vi.waitFor(() => expect(task.status).toBe(TASK_STATUS.COMPLETED));
     const worktreeDir = join(cwd, 'app');
     const created = getEvents(orc).find((event) => event.type === SWARM_EVENT_TYPE.WORKTREE_CREATED);
-    expect(cwd).toBe(join(dir, '.swarm', 'tasks', task.taskId, 'workspace'));
+    expect(cwd).toBe(orc.getTaskWorkspaceDir(task.taskId));
     expect(existsSync(join(worktreeDir, '.git'))).toBe(true);
     expect(created?.taskId).toBe(task.taskId);
     expect(created?.payload?.slug).toBe('app');
@@ -106,7 +106,7 @@ describe('project git worktree', () => {
     const task = orc.createRootTask('Implementar mudança', 'Manager', undefined, [], undefined, [project.slug]);
 
     await vi.waitFor(() => expect(task.status).toBe(TASK_STATUS.REVIEW));
-    const mirror = join(dir, '.swarm', 'projects', 'app', 'repo.git');
+    const mirror = orc.workspace.mirrorDir('app');
     const branch = `kca/${task.taskId}/integration`;
     expect(git(dir, [`--git-dir=${mirror}`, 'show', `${branch}:task_2.txt`])).toBe('task_2');
     expect(git(dir, [`--git-dir=${mirror}`, 'show', `${branch}:task_3.txt`])).toBe('task_3');
@@ -128,9 +128,9 @@ describe('project git worktree', () => {
     expect(finalMerge?.payload?.from).toBe(branch);
 
     orc.archiveByStatus(TASK_STATUS.COMPLETED);
-    expect(existsSync(join(dir, '.swarm', 'tasks', '_archived', task.taskId, 'workspace', 'app'))).toBe(false);
-    expect(existsSync(join(dir, '.swarm', 'tasks', '_archived', 'task_2', 'workspace', 'app'))).toBe(false);
-    expect(existsSync(join(dir, '.swarm', 'tasks', '_archived', 'task_3', 'workspace', 'app'))).toBe(false);
+    expect(existsSync(orc.workspace.projectDir(task.taskId, 'app'))).toBe(false);
+    expect(existsSync(orc.workspace.projectDir('task_2', 'app'))).toBe(false);
+    expect(existsSync(orc.workspace.projectDir('task_3', 'app'))).toBe(false);
   });
 
   it('auto-merges Manager root when every linked project has autoMerge=true', async () => {

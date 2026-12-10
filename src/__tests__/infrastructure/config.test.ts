@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { resolve, join } from 'node:path';
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { loadConfig } from '../../infrastructure/config.js';
 
 describe('Config data-root convention', () => {
@@ -21,15 +22,18 @@ describe('Config data-root convention', () => {
     expect(config.dataDir).toBe('/tmp/custom-kca');
   });
 
-  it('swarm data lives under .swarm subdir of dataDir', () => {
-    const config = loadConfig();
-    const eventLog = join(config.dataDir, '.swarm', 'events', 'current.jsonl');
-    const snapshot = join(config.dataDir, '.swarm', 'state.snapshot.json');
-    const tasksDir = join(config.dataDir, '.swarm', 'tasks');
-
-    expect(eventLog).toContain('.swarm/events/current.jsonl');
-    expect(snapshot).toContain('.swarm/state.snapshot.json');
-    expect(tasksDir).toContain('.swarm/tasks');
+  it('prioriza a URL do PostgreSQL indicada pelo ambiente sobre a do arquivo', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'config-pg-'));
+    try {
+      const configPath = join(dir, 'swarm.yml');
+      writeFileSync(configPath, 'database_url: postgres://localhost/arquivo\n');
+      process.env.SWARM_DATABASE_URL = 'postgres://localhost/ambiente';
+      expect(loadConfig(configPath).databaseUrl).toBe('postgres://localhost/ambiente');
+      delete process.env.SWARM_DATABASE_URL;
+      expect(loadConfig(configPath).databaseUrl).toBe('postgres://localhost/arquivo');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('models default to deepseek provider', () => {

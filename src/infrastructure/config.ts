@@ -14,6 +14,7 @@ export interface ModelConfig {
 export interface SwarmConfig {
   port: number;
   dataDir: string;
+  databaseUrl: string;
   logLevel: string;
   runTimeoutMs: number;
   maxConcurrentRuns: number;
@@ -31,10 +32,9 @@ export interface SwarmConfig {
 
 const DEFAULTS: SwarmConfig = {
   port: 35000,
-  // Data root: ~/.kca — all swarm persistence lives under ~/.kca/.swarm/
-  // Override via SWARM_DATA_DIR envvar or data_dir in swarm.yml.
-  // Structure: .swarm/{events,tasks,state.snapshot.json}
+  // Diretório de execução para Git, agentes e autenticação nativa.
   dataDir: resolve(homedir(), '.kca'),
+  databaseUrl: '',
   logLevel: 'info',
   runTimeoutMs: 300_000,
   maxConcurrentRuns: 4,
@@ -80,6 +80,8 @@ function loadConfigFile(configPath?: string): Partial<SwarmConfig> {
 interface FileConfigRaw {
   port?: number;
   dataDir?: string;
+  databaseUrl?: string;
+  database_url?: string;
   'data_dir'?: string;
   logLevel?: string;
   'log_level'?: string;
@@ -99,6 +101,8 @@ function normalizeFileConfig(raw: FileConfigRaw): Partial<SwarmConfig> {
   const result: Partial<SwarmConfig> = {};
 
   if (typeof raw.port === 'number') result.port = raw.port;
+  const databaseUrl = raw.databaseUrl ?? raw.database_url;
+  if (typeof databaseUrl === 'string') result.databaseUrl = databaseUrl;
   if (typeof raw.dataDir === 'string') result.dataDir = raw.dataDir;
   else if (typeof raw['data_dir'] === 'string') result.dataDir = raw['data_dir'];
   if (typeof raw.logLevel === 'string') result.logLevel = raw.logLevel;
@@ -149,6 +153,10 @@ function parseSimpleYamlConfig(content: string): Partial<SwarmConfig> {
       continue;
     }
 
+    if (inModels && !/^\s/.test(line)) {
+      inModels = false;
+      currentModel = null;
+    }
     if (inModels) {
       const modelMatch = trimmed.match(/^(\w+):$/);
       if (modelMatch) {
@@ -165,11 +173,6 @@ function parseSimpleYamlConfig(content: string): Partial<SwarmConfig> {
         continue;
       }
 
-      // If indentation goes back, exit models block
-      if (!trimmed.startsWith(' ') && !trimmed.startsWith('\t')) {
-        inModels = false;
-        currentModel = null;
-      }
       continue;
     }
 
@@ -210,6 +213,9 @@ function readEnvOverrides(): Partial<SwarmConfig> {
   const port = readPositiveIntEnv('SWARM_PORT');
   if (port !== undefined) overrides.port = port;
 
+  const databaseUrl = process.env.SWARM_DATABASE_URL;
+  if (databaseUrl !== undefined) overrides.databaseUrl = databaseUrl;
+
   const dataDir = process.env['SWARM_DATA_DIR'];
   if (typeof dataDir === 'string' && dataDir.trim()) overrides.dataDir = dataDir.trim();
 
@@ -242,6 +248,7 @@ function readPositiveIntEnv(key: string): number | undefined {
 function mergeConfig(fileConfig: Partial<SwarmConfig>, envOverrides: Partial<SwarmConfig>): SwarmConfig {
   return {
     port: envOverrides.port ?? fileConfig.port ?? DEFAULTS.port,
+    databaseUrl: envOverrides.databaseUrl ?? fileConfig.databaseUrl ?? DEFAULTS.databaseUrl,
     dataDir: envOverrides.dataDir ?? fileConfig.dataDir ?? DEFAULTS.dataDir,
     logLevel: envOverrides.logLevel ?? fileConfig.logLevel ?? DEFAULTS.logLevel,
     runTimeoutMs: envOverrides.runTimeoutMs ?? fileConfig.runTimeoutMs ?? DEFAULTS.runTimeoutMs,
@@ -277,6 +284,9 @@ export function loadConfig(configPath?: string): SwarmConfig {
 }
 
 function validateConfig(config: SwarmConfig): void {
+  if (!URL.canParse(config.databaseUrl) || !['postgres:', 'postgresql:'].includes(new URL(config.databaseUrl).protocol)) {
+    throw new Error('SWARM_DATABASE_URL deve identificar uma conexão PostgreSQL válida');
+  }
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
     throw new Error(`SWARM_PORT deve ser inteiro entre 1-65535, recebeu: ${config.port}`);
   }

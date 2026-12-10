@@ -1,6 +1,6 @@
 import type { Task, TaskChatMessage, TaskMetadata } from '../domain/task.js';
 import type { SwarmEvent } from '../domain/events.js';
-import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-file-store.js';
+import type { ScopeSpecItem, ProgressLogEntry, EnvResume } from '../infrastructure/persistence/task-store.js';
 import { MICRO_CYCLE_INSTRUCTION, chooseContextStrategy } from './context-router.js';
 
 /**
