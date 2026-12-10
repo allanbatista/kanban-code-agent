@@ -42,6 +42,15 @@ describe('CreateTaskDialog (T06)', () => {
     useSettingsStore.setState({ agentDefault: 'pi' });
   });
 
+  it('preserva a mensagem e apresenta a causa quando a criação falha', async () => {
+    mockCreateTask.mockRejectedValueOnce(new Error('Failed to fetch'));
+    render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Teste de rede' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Criar' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Failed to fetch');
+    expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe('Teste de rede');
+  });
+
   it('renders dialog title when open', () => {
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
     expect(screen.getByText('Nova Tarefa')).toBeDefined();
@@ -63,7 +72,9 @@ describe('CreateTaskDialog (T06)', () => {
   it('sends default agent in runtimeConfig', async () => {
     mockCreateTask.mockResolvedValueOnce({ id: 't1' });
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
-    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), { target: { value: 'fazer X' } });
+    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), {
+      target: { value: 'fazer X' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Criar' }));
     await waitFor(() =>
       expect(mockCreateTask).toHaveBeenCalledWith(
@@ -76,7 +87,9 @@ describe('CreateTaskDialog (T06)', () => {
     useSettingsStore.setState({ agentDefault: 'codex' });
     mockCreateTask.mockResolvedValueOnce({ id: 't1' });
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
-    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), { target: { value: 'fazer X' } });
+    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), {
+      target: { value: 'fazer X' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Criar' }));
     await waitFor(() =>
       expect(mockCreateTask).toHaveBeenCalledWith(
@@ -95,23 +108,31 @@ describe('CreateTaskDialog (T06)', () => {
   it('create buttons are disabled when message is empty', () => {
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Criar' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: 'Criar e executar' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Criar e executar' }).hasAttribute('disabled')).toBe(
+      true,
+    );
   });
 
   it('sends message and execute flag on Criar e executar', async () => {
     mockCreateTask.mockResolvedValueOnce({ id: 't1' });
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
-    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), { target: { value: 'fazer X' } });
+    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), {
+      target: { value: 'fazer X' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Criar e executar' }));
     await waitFor(() =>
-      expect(mockCreateTask).toHaveBeenCalledWith(expect.objectContaining({ message: 'fazer X', execute: true })),
+      expect(mockCreateTask).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'fazer X', execute: true }),
+      ),
     );
   });
 
   it('sends selected projectIds', async () => {
     mockCreateTask.mockResolvedValueOnce({ id: 't1' });
     render(<CreateTaskDialog open={true} onOpenChange={vi.fn()} />);
-    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), { target: { value: 'fazer X' } });
+    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa...'), {
+      target: { value: 'fazer X' },
+    });
     fireEvent.click(screen.getByLabelText('App'));
     fireEvent.click(screen.getByRole('button', { name: 'Criar' }));
     await waitFor(() =>

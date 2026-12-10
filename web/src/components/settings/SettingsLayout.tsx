@@ -18,9 +18,9 @@ export function SettingsLayout() {
 
   return (
     <PageContainer>
-      <div className="flex h-[calc(100vh-3.5rem)] min-h-0 overflow-hidden">
+      <div className="flex h-[calc(100vh-3.5rem)] min-h-0 flex-col overflow-hidden sm:flex-row">
         <SettingsSidebar active={section} onChange={handleSectionChange} />
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {section === 'appearance' && <AppearanceSettings />}
           {section === 'providers' && <ProvidersSettings />}
           {section === 'advanced' && <AdvancedSettings />}
