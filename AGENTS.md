@@ -11,12 +11,12 @@ CodeReviewer, QA e Generic — cada um executado sobre o SDK
 delegar e observar todo o processo até a entrega** da task concluída, sem
 acompanhar manualmente cada passo.
 
-O sistema é **event-driven** e **event-sourced**: o event log append-only
-(`.swarm/events/current.jsonl`) é a fonte da verdade e os snapshots são
-projeções reconstruíveis. Isso garante que tudo seja **auditável e
-rastreável** e que o estado sobreviva a reinícios e crashes (recuperação por
-replay). A persistência usa **filesystem como banco de dados** (snapshot JSON,
-event log NDJSON, chat e anexos por task), sem dependência de um SGBD externo.
+O sistema é **event-driven** e **event-sourced**. O histórico append-only de
+`swarm_events` no **PostgreSQL 17 ou superior** é a fonte da verdade. O replay
+reconstrói as projeções desde o último snapshot ou desde o primeiro evento.
+O PostgreSQL também guarda configurações, continuidade e bytes de anexos e
+artefatos. Git, os workspaces dos agentes e a autenticação nativa do Codex
+usam o sistema de arquivos durante a execução.
 
 As tasks seguem um ciclo de vida explícito
 (`PENDING → QUEUED → RUNNING → WAITING → COMPLETED | FAILED | CANCELLED`),
@@ -38,8 +38,8 @@ O código segue **Clean Architecture em 3 camadas mais um entry point de CLI**:
   inversão de dependência (Orquestrator, Scheduler, WorkerPool, PiClient,
   PromptBuilder, DecisionParser, BudgetTracker).
 - **Infrastructure** (`src/infrastructure/`) — adaptadores concretos de
-  persistência, filesystem, rede e logging (EventStore, SnapshotStore,
-  TaskFileStore, PathSandbox, AtomicWriter, Logger, AuditTrail, Config, API
+  persistência, filesystem, rede e logging (PostgresDatabase, EventStore,
+  SnapshotStore, TaskStore, SettingsStore, TaskWorkspace, PathSandbox, Logger, Config, API
   Fastify HTTP/WS/SSE).
 - **CLI** (`src/cli/`) — entry points: modo `server` (API + UI) e modo `run`
   (task única).
@@ -64,7 +64,7 @@ Para a prova de conceito foi implementado uma arquitetura totalmente event drive
 - Sempre priorize consistência e resiliencia
 - Utilize Stack node
 - Tudo precisa ser auditável e rastreável
-- Database as filesystem
+- Persista o estado durável do produto no PostgreSQL. Confirme o evento e seus efeitos na mesma transação antes de atualizar o quadro. Use PostgreSQL real com um schema isolado para validar a persistência.
 - Configurações podem ser feitas via file ou envvar, sempre priorizando a envvar.
 - Siga os guidelines de codificação em ./docs/software/CODE_GUIDELINE.md
 - Utilize o graphify desde o começo. após grandes alterações, atualize o graphify com `graphify update`

@@ -20,9 +20,9 @@ Sistema de orquestração multi-agent com arquitetura event-driven em 3 camadas.
 │  BudgetTracker                           │
 ├─────────────────────────────────────────┤
 │          Infrastructure (adapters)        │
-│  EventStore, SnapshotStore, TaskFileStore │
-│  PathSandbox, AtomicWriter               │
-│  Logger, AuditTrail, Config              │
+│  PostgresDatabase, EventStore, TaskStore │
+│  SnapshotStore, SettingsStore            │
+│  TaskWorkspace, PathSandbox, Logger      │
 ├─────────────────────────────────────────┤
 │            Domain (pure types)            │
 │  Task, Agent, Run, SwarmEvent, WaitGroup │
@@ -62,13 +62,15 @@ Casos de uso e orquestração. Depende apenas de domain e interfaces de infrastr
 
 Adaptadores concretos para persistência, filesystem, rede e logging.
 
-- **EventStore**: Append-only JSONL (`.swarm/events/current.jsonl`)
-- **SnapshotStore**: Snapshot atômico com backup (`.swarm/state.snapshot.json`)
-- **TaskFileStore**: Arquivos por task (YAML, JSONL, anexos)
+- **PostgresDatabase** mantém a conexão ao PostgreSQL 17 ou superior e a exclusividade do escritor por banco e schema.
+- **EventStore** grava eventos em `swarm_events`, confirma o lote e seus efeitos em uma transação e lê o histórico em ordem de `seq`.
+- **SnapshotStore** grava a projeção reconstruível e o cursor do último evento em `swarm_snapshot`.
+- **TaskStore** persiste escopo, progresso e contexto de retomada em `swarm_continuity`, e metadados e bytes de anexos e artefatos em `swarm_files`.
+- **SettingsStore** guarda as configurações editáveis em `swarm_settings`.
+- **TaskWorkspace** prepara o diretório de execução da instalação e materializa os arquivos necessários ao agente a partir do banco.
 - **PathSandbox**: Validação rígida de paths (rejeita traversal, absolutos, symlinks, NUL)
-- **AtomicWriter**: Escrita atômica via write+rename
+- **AtomicWriter** atualiza atomicamente a configuração local da integração com o Codex.
 - **Logger**: Logger estruturado JSON (níveis trace→fatal)
-- **AuditTrail**: Trilha de auditoria append-only
 - **Config**: Gerenciamento de configuração (envvar > arquivo > default)
 - **API**: Fastify HTTP + WebSocket + SSE com Zod validation
 
@@ -113,9 +115,7 @@ Camada de agents intercambiáveis e execução containerizada:
 - **Worker bundle** (`scripts/build-worker-bundle.mjs`, `pnpm build:worker`):
   esbuild single-file de `worker.mjs` + `mcp-bridge.mjs` em `dist-worker/`,
   montável read-only em qualquer imagem glibc.
-- **Settings persistente** (`src/infrastructure/persistence/settings-store.ts`):
-  `.swarm/settings.json` (0600) — agent default + provider keys (mascaradas na
-  leitura), fonte de runtime com fallback para envvar.
+- **Settings de execução**. O runtime lê do PostgreSQL o agente padrão e a chave do provedor. Para uma chave ausente usa a variável de ambiente do provedor. A API mascara as chaves nas respostas.
 
 > systemd foi **removido** nesta iteração; `SWARM_ISOLATION` aceita apenas
 > `inproc` (default) e `docker`.
@@ -134,11 +134,11 @@ TASK_CREATED → TASK_QUEUED → TASK_STARTED → RUN_STARTED
 
 ### Event Sourcing
 
-O event log (`current.jsonl`) é a fonte da verdade. Snapshots são projeções reconstruíveis. Cada evento é imutável e append-only.
+O histórico imutável de `swarm_events` é a fonte da verdade para tarefas, chat, runs e projetos. O replay parte do cursor do snapshot ou reconstrói a projeção desde o primeiro evento. O orquestrador publica mudanças após a confirmação do banco.
 
 ### Inversão de Dependência
 
-O Orquestrator recebe suas dependências (EventStore, SnapshotStore, TaskFileStore, Sandbox) via constructor. Isso permite testes com stores reais em tmpdir sem acoplamento a paths fixos.
+A fábrica da CLI injeta os adaptadores SQL e o `TaskWorkspace` no `Orquestrator`. Nos testes de integração, cada instalação ganha um schema próprio em um PostgreSQL real e usa um diretório temporário para os processos locais.
 
 ### Segurança de Filesystem
 
@@ -150,41 +150,27 @@ PromptBuilder é uma função pura: mesmo input produz mesmo output. O chat só 
 
 ### Configuração
 
-Prioridade: envvar > arquivo (`swarm.yml`) > defaults. Permite override por ambiente sem modificar arquivos.
+A URI de conexão é obrigatória. `SWARM_DATABASE_URL` tem prioridade sobre `database_url` em `swarm.yml` ou `databaseUrl` em `swarm.json`. Servidor e CLI abrem o schema, adquirem o bloqueio de escritor e inicializam as tabelas antes de aceitar trabalho.
 
-### Data Root
+### Instalação e arquivos de execução
 
-A persistência do swarm vive fora do projeto, no diretório do usuário:
+O PostgreSQL atribui um UUID à instalação e o conserva em `swarm_installation`. O `TaskWorkspace` usa o mesmo identificador sob `SWARM_DATA_DIR` (padrão `~/.kca`). No host, os caminhos relativos a essa raiz são os seguintes.
 
-```
-~/.kca/                          ← dataDir (configurável via SWARM_DATA_DIR)
-  └── .swarm/                    ← subdiretório do swarm
-      ├── events/
-      │   └── current.jsonl      ← event log append-only (SSOT)
-      ├── tasks/
-      │   ├── {taskId}/
-      │   │   ├── chat.jsonl     ← log de chat da task
-      │   │   ├── artifacts/     ← artefatos gerados pelo agente
-      │   │   ├── attachments/   ← anexos do humano
-      │   │   └── workspace/     ← cwd isolado da execução
-      │   └── _archived/         ← tasks arquivadas
-      ├── projects/
-      │   └── {slug}/
-      │       ├── project.json   ← slug/gitUrl/defaultBranch/autoMerge
-      │       └── repo.git/      ← mirror Git compartilhado pelos worktrees
-      └── state.snapshot.json    ← snapshot do estado
-```
+| Uso | Caminho relativo a `SWARM_DATA_DIR` |
+| --- | --- |
+| Mirror Git do projeto | `.swarm-runtime/<installationId>/projects/<slug>/repo.git/` |
+| Diretório do run | `.swarm-runtime/<installationId>/tasks/<taskId>/workspace/` |
+| Checkout do projeto | `.swarm-runtime/<installationId>/tasks/<taskId>/workspace/<slug>/` |
+| Login e configuração nativos do Codex (`CODEX_HOME`) | `.swarm/auth/codex/` |
 
-- **`dataDir`** (default `~/.kca`): raiz de toda persistência. Override com `SWARM_DATA_DIR` envvar ou `data_dir` em `swarm.yml`.
-- **`.swarm/`**: subdiretório fixo para dados do swarm (eventos, tasks, snapshot).
-- Projetos ficam em `.swarm/projects/<slug>/project.json` e também são reconstruíveis por eventos `PROJECT_*`.
-- Tasks vinculadas a projeto usam worktree em `.swarm/tasks/<taskId>/workspace/<slug>/`; o branch padrão só é escrito pelo Master.
+O run recebe os anexos e artefatos necessários em `.kanban/<taskId>/` dentro do workspace. Os bytes duráveis continuam em `swarm_files`. Um banco novo inicia com quadro vazio, inclusive quando `SWARM_DATA_DIR` já contém arquivos de uma instalação anterior.
 
 ## Stack
 
 | Camada | Tecnologia |
 |--------|-----------|
 | Runtime | Node.js 22+ / TypeScript |
+| Persistência | PostgreSQL 17 ou superior, driver `pg` |
 | API HTTP | Fastify + Zod |
 | WebSocket | @fastify/websocket |
 | Frontend | React 19 + Vite 8 + Tailwind 4 + shadcn/ui |
@@ -204,8 +190,12 @@ A persistência do swarm vive fora do projeto, no diretório do usuário:
 
 ## Testes
 
+As suítes de integração e de navegador recebem `SWARM_DATABASE_URL` de um banco de teste que permite criar schemas. O teste de navegador usa Chrome, selecionável com `CHROME_BIN`. O [guia de uso](../usage/README.md) descreve como iniciar o PostgreSQL de desenvolvimento.
+
 ```bash
-pnpm test          # Todos os testes (284 testes, 15 arquivos)
+pnpm test          # Backend, persistência e integrações
+pnpm --dir web test # Componentes e stores da interface
+pnpm test:browser  # Quadro, navegação e formulários em Chrome
 pnpm test:watch    # Modo watch
 pnpm lint          # ESLint
 pnpm typecheck     # Verificação de tipos

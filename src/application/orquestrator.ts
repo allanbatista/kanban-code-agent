@@ -931,13 +931,7 @@ export class Orquestrator extends EventEmitter {
     return this.nextSeq - 1;
   }
 
-  /**
-   * Append a human attachment to a task mid-conversation (F6.T4). Writes the
-   * bytes into the task's attachments/ dir, appends a user chat message carrying
-   * the AttachmentRef and emits MESSAGE_APPENDED so it is durable/replayable and
-   * the agent can read it on its next run. Dep-free (no multipart): the byte
-   * payload arrives as a Buffer decoded at the route boundary.
-   */
+  /** Grava os bytes do anexo e a mensagem que o referencia na mesma transação. */
   appendUserAttachment(taskId: string, fileName: string, data: Buffer, message?: string): AttachmentRef {
     this.assertWriter();
     const task = this.tasks.get(taskId);
@@ -1931,7 +1925,7 @@ export class Orquestrator extends EventEmitter {
     return message;
   }
 
-  // Writes an artifact file, registers it on the task and emits ARTIFACT_CREATED.
+  // Um nome já registrado conserva a mesma entrada quando o conteúdo muda.
   createArtifact(
     task: Task,
     fileName: string,
@@ -2595,17 +2589,7 @@ export class Orquestrator extends EventEmitter {
     return projects.length > 0 && projects.every((project) => project.autoMerge);
   }
 
-  /**
-   * Definition of Done (§11) gate, enforced before a Manager root reaches REVIEW.
-   * Checks the cumulative, machine-verifiable criteria:
-   *  - tree closure (no open subtasks),
-   *  - independent evaluation (QA + Code Reviewer both approved, when required),
-   *  - artifact integrity (every declared artifact exists on disk),
-   *  - budget sanity,
-   *  - memory consolidation (a closing progress-log entry).
-   * The auto-seeded single scope-spec item is advisory (the agent rarely flips
-   * it), so it never hard-blocks; an explicit multi-item scope-spec does.
-   */
+  /** Valida os critérios de entrega antes de encaminhar a tarefa raiz para REVIEW. */
   private checkDoD(task: Task): { passed: boolean; failures: string[] } {
     const failures: string[] = [];
 
@@ -3352,12 +3336,6 @@ export class Orquestrator extends EventEmitter {
     for (const task of this.tasks.values()) this.taskHistory.prepare(task, true).commit();
   }
 
-  /**
-   * Rebuild each event's `processedByTaskIds` (the per-task "already consumed"
-   * flag) from the persisted wait groups. This flag mutates in-place after the
-   * event is appended to the log, so it is not in events.jsonl; the equivalent
-   * `group.processedEventIds` IS persisted on the runs, so we replay it here.
-   */
   private rederiveProcessedEvents(): void {
     const eventById = new Map(this.events.map((event) => [event.eventId, event]));
     for (const task of this.tasks.values()) {
