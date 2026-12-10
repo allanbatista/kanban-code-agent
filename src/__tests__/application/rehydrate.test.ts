@@ -1,16 +1,15 @@
+import { queryTestDatabase } from '../_helpers/postgres.js';
+import { createTestPersistence, removeTestInstallation, testDatabaseUrl } from '../_helpers/orquestrator-fixture.js';
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, unlinkSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import { Orquestrator } from '../../application/orquestrator.js';
 import { PiAgentClient } from '../../application/pi-client.js';
 import type { AgentRunner } from '../../application/pi-client.js';
-import { EventStore } from '../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
 import { TASK_STATUS } from '../../domain/types.js';
+import type { EventRecord } from '../../infrastructure/persistence/event-store.js';
 import type { Agent } from '../../domain/agent.js';
 import type { OrquestratorDeps } from '../../application/orquestrator.js';
 import { completedDecision } from '../_helpers/mock-agent.js';
@@ -32,12 +31,8 @@ const runner: AgentRunner = {
 };
 
 function deps(dir: string): OrquestratorDeps {
-  const sandbox = new PathSandbox(dir);
   return {
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
+    ...createTestPersistence(dir),
     agents: [engineer],
     piClient: new PiAgentClient(runner, '', ['write'], MODELS, 60),
     models: MODELS,
@@ -46,7 +41,7 @@ function deps(dir: string): OrquestratorDeps {
 
 describe('Rehydration + replay-fold (F2.T1/T5)', () => {
   let dir: string;
-  afterEach(() => { if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ } });
+  afterEach(() => { if (dir) removeTestInstallation(dir); });
 
   it('reconstructs the same task state from snapshot and from events-only fold', async () => {
     dir = mkdtempSync(join(tmpdir(), 'rehy-'));
@@ -71,19 +66,16 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     expect(t2.chat.length).toBe(chatLen);
 
     orc2.shutdown();
-    // 3. Delete the snapshot → force the events-only fold, and compare key fields.
-    const snapshotFile = join(dir, '.swarm', 'state.snapshot.json');
-    if (existsSync(snapshotFile)) unlinkSync(snapshotFile);
-    // Also remove the per-task chat file so chat MUST be rebuilt from events.
-    const chatFile = join(dir, '.swarm', 'tasks', taskId, 'chat.jsonl');
-    if (existsSync(chatFile)) unlinkSync(chatFile);
+    const sql = testDatabaseUrl(dir);
+    expect(queryTestDatabase(sql, 'DELETE FROM swarm_snapshot RETURNING singleton')).toHaveLength(1);
 
     const orc3 = new Orquestrator(deps(dir), { resetState: true });
     const t3 = orc3.tasks.get(taskId)!;
     expect(t3).toBeDefined();
     expect(t3.status).toBe(TASK_STATUS.COMPLETED);            // status from events
     expect(t3.artifacts.length).toBe(1);                      // artifacts from ARTIFACT_CREATED
-    expect(t3.chat.some((m) => m.text === 'entrega final')).toBe(true); // chat from events
+    expect(t3.chat).toEqual(task.chat);
+    expect(t3.metrics.tokens).toEqual(task.metrics.tokens); // chat from events
     expect(t3.metrics.cost).toBeCloseTo(cost, 6);             // metrics from HEARTBEAT
     orc3.shutdown();
     expect(t3.runs.length).toBeGreaterThan(0);                // runs reconstructed
@@ -94,12 +86,13 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     const first = new Orquestrator(deps(dir), { stopWhenWaiting: true });
     const root = first.createRootTask('Pedido original', 'inbox');
     first.createProject({ name: 'Antigo', slug: 'app' });
-    const snapshotFile = join(dir, '.swarm', 'state.snapshot.json');
-    const older = readFileSync(snapshotFile);
+    const sql = testDatabaseUrl(dir);
+    const [older] = queryTestDatabase<{ last_seq: string; state: unknown }>(sql,
+      'SELECT last_seq, state FROM swarm_snapshot');
     first.deleteProject('app');
     first.createProject({ name: 'Novo', slug: 'app' });
-    const mirror = join(dir, '.swarm', 'projects', 'app', 'repo.git');
-    mkdirSync(mirror);
+    const mirror = first.workspace.mirrorDir('app');
+    mkdirSync(mirror, { recursive: true });
     writeFileSync(join(mirror, 'HEAD'), 'ref: refs/heads/atual');
     first.updateTaskProjects(root.taskId, ['app']);
     first.updateTaskRuntimeConfig(root.taskId, { model: 'deep', effort: 'high' });
@@ -107,7 +100,7 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     first.appendUserMessage(root.taskId, 'mesma mensagem');
     const child = first.spawnSubtask(root, 'Engineer', 'Filha', 'instrução da filha');
     first.shutdown();
-    writeFileSync(snapshotFile, older);
+    queryTestDatabase(sql, 'UPDATE swarm_snapshot SET last_seq = $1, state = $2', [older.last_seq, older.state]);
 
     for (let restart = 0; restart < 2; restart++) {
       const restored = new Orquestrator(deps(dir), { stopWhenWaiting: true });
@@ -126,14 +119,43 @@ describe('Rehydration + replay-fold (F2.T1/T5)', () => {
     }
   });
 
+  it('preserva o efeito original de uma mensagem quando a identidade é repetida ou tem conteúdo conflitante', () => {
+    dir = mkdtempSync(join(tmpdir(), 'kca-identidade-'));
+    const first = new Orquestrator(deps(dir));
+    const task = first.createRootTask('Pedido', 'inbox');
+    first.appendUserMessage(task.taskId, 'primeira');
+    first.shutdown();
+    const sql = testDatabaseUrl(dir);
+    const [{ record }] = queryTestDatabase<{ record: EventRecord }>(sql,
+      "SELECT record FROM swarm_events WHERE record->>'type' = 'MESSAGE_APPENDED'");
+    function insert(event: EventRecord) {
+      return queryTestDatabase(sql, 'INSERT INTO swarm_events (seq, event_id, record) VALUES ($1, $2, $3)',
+        [event.seq, event.eventId, event]);
+    }
+    expect(() => insert(record)).toThrow(expect.objectContaining({ code: '23505' }));
+    const conflicting = { ...record, seq: record.seq + 1, messages: [{ ...record.messages![0], text: 'conflito' }] };
+    expect(() => insert(conflicting)).toThrow(expect.objectContaining({ code: '23505' }));
+    expect(queryTestDatabase(sql, 'SELECT record FROM swarm_events WHERE event_id = $1', [record.eventId])).toEqual([{ record }]);
+    queryTestDatabase(sql, 'DELETE FROM swarm_snapshot');
+    const recovered = new Orquestrator(deps(dir));
+    try {
+      expect(recovered.tasks.get(task.taskId)?.chat.map(({ text }) => text)).toEqual(['Pedido', 'primeira']);
+    } finally {
+      recovered.shutdown();
+    }
+  });
+
   it('libera o bloqueio mesmo se a recuperação falhar sem encerrar o processo', () => {
     dir = mkdtempSync(join(tmpdir(), 'kca-boot-'));
-    const log = join(dir, '.swarm', 'events', 'current.jsonl');
-    mkdirSync(join(dir, '.swarm', 'events'), { recursive: true });
-    writeFileSync(log, 'linha inválida no meio\n{}\n');
-    expect(() => new Orquestrator(deps(dir))).toThrow(SyntaxError);
-    writeFileSync(log, '');
+    const first = new Orquestrator(deps(dir));
+    const task = first.createRootTask('Pedido confirmado', 'inbox');
+    first.shutdown();
+    const sql = testDatabaseUrl(dir);
+    queryTestDatabase(sql, "UPDATE swarm_snapshot SET state = jsonb_set(state, '{tasks}', '[null]')");
+    expect(() => new Orquestrator(deps(dir))).toThrow(TypeError);
+    queryTestDatabase(sql, 'DELETE FROM swarm_snapshot');
     const restarted = new Orquestrator(deps(dir));
+    expect(restarted.tasks.get(task.taskId)?.title).toBe('Pedido confirmado');
     restarted.shutdown();
     expect(() => restarted.createRootTask('Encerrado', 'inbox')).toThrow('encerrado');
   });

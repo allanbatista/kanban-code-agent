@@ -3,16 +3,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createWorkerServer, listenWorkerServer, type WorkerServer } from '../../worker/server.js';
 import { createWorkerExecutor } from '../../worker/executor.js';
 import { WorkerSupervisor } from '../../infrastructure/process/worker-supervisor.js';
 import { codexHomePath } from '../../infrastructure/security/codex-home.js';
 import { parseDecision } from '../../application/decision-parser.js';
-import { buildOrquestrator } from '../_helpers/orquestrator-fixture.js';
-import { testAgent } from '../_helpers/mock-agent.js';
-import { createPiClient } from '../_helpers/orquestrator-fixture.js';
+import { Orquestrator } from '../../application/orquestrator.js';
+import { createDeps, createPiClient, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 
 const FAKE_APP_SERVER = fileURLToPath(new URL('../_helpers/fake-codex-app-server.mjs', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
@@ -153,30 +152,29 @@ describe('worker docker real com agent codex', () => {
     'roda um turno codex num container real e devolve a decisao pela UDS montada',
     async () => {
       const piClient = createPiClient([]);
-      const { orquestrator, dir, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
+      const dir = mkdtempSync(join(tmpdir(), 'kca-codex-docker-'));
+      const deps = createDeps(dir, piClient);
       const supervisor = new WorkerSupervisor(piClient, {
         mode: 'docker',
         runTimeoutMs: 60_000,
-        dataDir: dir,
+        dataDir: deps.workspace.directory,
+        installationId: deps.database.installationId,
         workingDirectory: REPO_ROOT,
         workerImage: 'node:24-slim',
         codexHome: codexHomePath(dir),
         // fake app-server (no repo montado) faz de codex; -e SWARM_CODEX_BIN no container.
         codexBin: CONTAINER_FAKE,
       });
+      const orquestrator = new Orquestrator({ ...deps, workerSupervisor: supervisor });
       try {
         const task = orquestrator.createRootTask('rodar', 'agent-tester', { agent: 'codex', model: 'fast', effort: 'off' });
-
-        const result = await supervisor.runAgent(testAgent, task, orquestrator, []);
-        const decision = parseDecision(result.output);
-
-        expect(decision.status).toBe('completed');
-        expect(decision.messages[0].text).toBe('feito pelo codex');
+        await orquestrator.waitUntilSettled(task);
+        expect(task.status).toBe('COMPLETED');
+        expect(task.resultMessages[0].text).toBe('feito pelo codex');
+        expect(task.metrics.tokens.total).toBe(19);
       } finally {
         orquestrator.shutdown();
-        cleanup();
-        // Sockets sob /tmp já removidos no finally do run; dir limpo pelo cleanup.
-        rmSync(join(dir, '.swarm', 'workers'), { recursive: true, force: true });
+        removeTestInstallation(dir);
       }
     },
     120_000,

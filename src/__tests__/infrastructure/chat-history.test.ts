@@ -1,21 +1,16 @@
+import { createTestPersistence, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { registerTaskRoutes } from '../../infrastructure/api/routes/tasks.js';
 import { Orquestrator } from '../../application/orquestrator.js';
 import { PiAgentClient } from '../../application/pi-client.js';
-import { EventStore } from '../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
-import { Task } from '../../domain/task.js';
 import type { Agent } from '../../domain/agent.js';
 
 function createOrquestrator(dir: string): Orquestrator {
-  const sandbox = new PathSandbox(dir);
   const allowedModels = {
     fast: { provider: 'test', modelId: 'test-fast' },
     balanced: { provider: 'test', modelId: 'test-balanced' },
@@ -29,10 +24,7 @@ function createOrquestrator(dir: string): Orquestrator {
   const piClient = new PiAgentClient(runner, '', ['read'], allowedModels, 60);
   const agents: Agent[] = [{ name: 'test', role: 'test', runtimeConfig: { model: 'fast', effort: 'off' }, tools: ['read'] }];
   const deps = {
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
+    ...createTestPersistence(dir),
     agents,
     piClient,
   };
@@ -49,13 +41,11 @@ describe('Chat history endpoint', () => {
     dir = mkdtempSync(join(tmpdir(), 'chat-'));
     orquestrator = createOrquestrator(dir);
 
-    const task = orquestrator.createRootTask('Test task', 'test');
+    const task = orquestrator.createRootTask('Test task', 'inbox');
     taskId = task.taskId;
 
-    // Add some chat messages
-    task.appendChat('user', 'text', 'Hello');
-    task.appendChat('assistant', 'text', 'Hi there');
-    orquestrator.taskFileStore.saveChat(taskId, task.chat);
+    orquestrator.appendUserMessage(taskId, 'Hello');
+    orquestrator.postAgentMessage(task, 'Hi there');
 
     fastify = Fastify();
     registerTaskRoutes(fastify, orquestrator);
@@ -63,7 +53,8 @@ describe('Chat history endpoint', () => {
 
   afterEach(async () => {
     await fastify.close();
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    orquestrator.shutdown();
+    removeTestInstallation(dir);
   });
 
   describe('GET /api/tasks/:taskId/chat', () => {
@@ -77,7 +68,9 @@ describe('Chat history endpoint', () => {
       const body = JSON.parse(response.body);
       expect(body).toHaveProperty('chat');
       expect(Array.isArray(body.chat)).toBe(true);
-      expect(body.chat.length).toBeGreaterThanOrEqual(2);
+      expect(body.chat.map(({ role, text }: { role: string; text: string }) => [role, text])).toEqual([
+        ['user', 'Test task'], ['user', 'Hello'], ['assistant', 'Hi there'],
+      ]);
     });
 
     it('returns 404 for nonexistent task', async () => {

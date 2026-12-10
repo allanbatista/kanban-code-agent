@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
@@ -7,14 +7,10 @@ import type { FastifyInstance } from 'fastify';
 import { Orquestrator } from '../../application/orquestrator.js';
 import { PiAgentClient } from '../../application/pi-client.js';
 import type { AgentRunner, AgentRunResult } from '../../application/pi-client.js';
-import { EventStore } from '../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
 import { TASK_STATUS } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
 import { completedDecision, waitingDecision } from '../_helpers/mock-agent.js';
-import { waitForStatus } from '../_helpers/orquestrator-fixture.js';
+import { waitForStatus, createTestPersistence, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { buildAndListen } from '../_helpers/e2e-server.js';
 
 const MODELS = {
@@ -27,12 +23,8 @@ const STATS = { tokens: { input: 5, output: 5, total: 10 }, cost: 0.001 };
 const verdict = (v: 'approved' | 'rejected') => JSON.stringify({ status: 'completed', verdict: v, criteria: [{ name: 'q', passed: v === 'approved' }], messages: [{ type: 'text', text: v }] });
 
 function makeOrc(dir: string, runner: AgentRunner, agents: Agent[]): Orquestrator {
-  const sandbox = new PathSandbox(dir);
   return new Orquestrator({
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
+    ...createTestPersistence(dir),
     agents,
     piClient: new PiAgentClient(runner, '', ['read', 'write'], MODELS, 60),
     models: MODELS,
@@ -49,7 +41,7 @@ describe('E2E: §12 workflow scenarios', () => {
     if (close) await close();
     close = undefined;
     orc = undefined;
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
+    removeTestInstallation(dir);
   });
 
   // Cenário A — alta complexidade: Manager → Architecture/Produto → Engineer →

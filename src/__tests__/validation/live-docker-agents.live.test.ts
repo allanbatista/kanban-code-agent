@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { WorkerSupervisor } from '../../infrastructure/process/worker-supervisor.js';
@@ -79,11 +79,12 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
       expect(hasDeepseek, 'DEEPSEEK_API_KEY ausente').toBe(true);
 
       const piClient = createPiClient([]); // runner do Master nunca roda (docker); so buildRunConfig.
-      const { orquestrator, dir, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
+      const { orquestrator, cleanup } = buildOrquestrator({ piClient }, { stopWhenWaiting: true });
       const supervisor = new WorkerSupervisor(piClient, {
         mode: 'docker',
         runTimeoutMs: 120_000,
-        dataDir: dir,
+        dataDir: orquestrator.workspace.directory,
+        installationId: basename(orquestrator.workspace.directory),
         workingDirectory: REPO_ROOT, // repo montado ro em /kca/app (worker via tsx).
         workerImage: 'node:24-slim',
         // Key do provider vai no --env-file 0600, nunca no argv.
@@ -94,9 +95,10 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
       try {
         const task = orquestrator.createRootTask(
           'Finalize a tarefa imediatamente com status completed e uma unica mensagem de texto "OK". Nao faca mais nada.',
-          'agent-tester',
+          'inbox',
           { agent: 'pi', model: 'fast', effort: 'off' },
         );
+        orquestrator.workspace.prepare(task.taskId);
         const result = await supervisor.runAgent(testAgent, task, orquestrator, []);
         const tokens = result.stats.tokens ?? {};
         // deepseek-v4-flash devolve `status: completed` de forma confiavel, mas o
@@ -117,7 +119,6 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
         expect(tokens.total ?? 0).toBeGreaterThan(0);
       } finally {
         orquestrator.shutdown();
-        rmSync(join(dir, '.swarm', 'workers'), { recursive: true, force: true });
         cleanup();
       }
     },
@@ -164,7 +165,8 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
       const supervisor = new WorkerSupervisor(piClient, {
         mode: 'docker',
         runTimeoutMs: 180_000,
-        dataDir: dir,
+        dataDir: orquestrator.workspace.directory,
+        installationId: basename(orquestrator.workspace.directory),
         workingDirectory: REPO_ROOT,
         workerImage: 'node:24-slim',
         // Bundle montado ro em /kca/bin: worker roda do bundle e codexBin default
@@ -179,10 +181,11 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
         const task = orquestrator.createRootTask(
           `Chame a tool post_message EXATAMENTE uma vez com o texto exato "${nonce}". ` +
             `Em seguida finalize a tarefa com status completed e uma mensagem curta de confirmacao.`,
-          'agent-tester',
+          'inbox',
           { agent: 'codex', model: 'fast', effort: 'off' },
         );
 
+        orquestrator.workspace.prepare(task.taskId);
         const result = await supervisor.runAgent(testAgent, task, orquestrator, []);
         const decision = parseDecision(result.output);
         const tokens = result.stats.tokens ?? {};
@@ -202,7 +205,6 @@ describe.skipIf(!runLive)('F4.2 live smoke: agents reais em Docker real', () => 
         // Credencial copiada NUNCA persiste apos o teste.
         rmSync(seededAuth, { force: true });
         orquestrator.shutdown();
-        rmSync(join(dir, '.swarm', 'workers'), { recursive: true, force: true });
         cleanup();
       }
     },

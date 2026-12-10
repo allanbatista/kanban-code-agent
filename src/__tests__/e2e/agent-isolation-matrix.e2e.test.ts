@@ -1,6 +1,7 @@
+import { createTestPersistence, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn as realSpawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -17,15 +18,9 @@ import {
   CONTAINER_DATA_DIR,
 } from '../../infrastructure/process/worker-supervisor.js';
 import { resolveDevcontainerImage } from '../../infrastructure/containers/devcontainer.js';
-import { SettingsStore } from '../../infrastructure/persistence/settings-store.js';
-import { EventStore } from '../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
 import { createWorkerServer, listenWorkerServer, type WorkerServer } from '../../worker/server.js';
 import { TASK_STATUS, SWARM_EVENT_TYPE, type AgentName } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
-import type { Task } from '../../domain/task.js';
 import type { SwarmEvent } from '../../domain/events.js';
 import { completedDecision } from '../_helpers/mock-agent.js';
 
@@ -109,6 +104,7 @@ function buildRouting(opts: HarnessOptions): { routing: RoutingAgentClient; piCa
       new CodexAgentClient('', AGENT_TOOLS, TEST_MODELS, 60, {
         codexHome: join(opts.dir, 'codexhome'),
         dataDir: opts.dir,
+        installationId: basename(opts.dir),
         spawn: makeCodexSpawn(opts.codexVariant ?? 'success', opts.codexChildren ?? []),
       }) as unknown as AgentClient,
     () => opts.defaultAgent ?? 'pi',
@@ -117,13 +113,9 @@ function buildRouting(opts: HarnessOptions): { routing: RoutingAgentClient; piCa
 }
 
 function buildOrc(opts: HarnessOptions): { orc: Orquestrator; piCalls: string[] } {
-  const sandbox = new PathSandbox(opts.dir);
   const { routing, piCalls } = buildRouting(opts);
   const deps: OrquestratorDeps = {
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
+    ...createTestPersistence(opts.dir),
     agents: opts.agents ?? [ag('Manager'), ag('Engineer')],
     piClient: routing,
     workerSupervisor: opts.workerSupervisor,
@@ -166,6 +158,7 @@ function fakeDockerSupervisor(
     mode: 'docker',
     runTimeoutMs: 5000,
     dataDir: dir,
+    installationId: basename(dir),
     startWorker: async (socketPath, _containerName, image) => {
       capture.images.push(image);
       const worker = createWorkerServer({
@@ -194,13 +187,7 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
 
   function scratch(prefix: string): string {
     const dir = mkdtempSync(join(tmpdir(), prefix));
-    cleanups.push(() => {
-      try {
-        rmSync(dir, { recursive: true, force: true });
-      } catch {
-        /* noop */
-      }
-    });
+    cleanups.push(() => removeTestInstallation(dir));
     return dir;
   }
 
@@ -391,14 +378,16 @@ describe('E2E F4.1 — matriz agent × isolation', () => {
     const dir = scratch('m-settings-');
     const origin = initGitOrigin(dir);
     // Persiste settings com agent 'codex' e alimenta o runtime a partir do store.
-    const store = new SettingsStore(dir);
+    const { settingsStore: store, database } = createTestPersistence(dir);
     const settings = store.load();
     settings.agent = 'codex';
     store.save(settings);
-    expect(store.getAgent()).toBe('codex');
+    const defaultAgent = store.getAgent();
+    database.close();
+    expect(defaultAgent).toBe('codex');
 
     const codexChildren: ChildProcess[] = [];
-    const { orc, piCalls } = buildOrc({ dir, isolation: 'inproc', defaultAgent: store.getAgent(), codexChildren });
+    const { orc, piCalls } = buildOrc({ dir, isolation: 'inproc', defaultAgent, codexChildren });
     cleanups.push(() => orc.shutdown());
 
     const project = orc.createProject({ name: 'App', slug: 'app', gitUrl: origin, defaultBranch: 'main' });

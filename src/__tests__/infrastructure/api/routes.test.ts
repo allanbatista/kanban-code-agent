@@ -1,16 +1,15 @@
+import { createTestPersistence, removeTestInstallation, createTestOrquestrator, testDatabaseUrl } from '../../_helpers/orquestrator-fixture.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 
-import { Orquestrator } from '../../../application/orquestrator.js';
+import type { Orquestrator } from '../../../application/orquestrator.js';
+import { createOrquestrator } from '../../../cli/orquestrator-factory.js';
+import { loadConfig } from '../../../infrastructure/config.js';
 import { PiAgentClient } from '../../../application/pi-client.js';
-import { EventStore } from '../../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../../infrastructure/filesystem/sandbox.js';
 import type { Agent } from '../../../domain/agent.js';
 import { makeRunner } from '../../_helpers/mock-agent.js';
 import { buildServer } from '../../_helpers/e2e-server.js';
@@ -25,12 +24,8 @@ const agent: Agent = { name: 'agent-tester', role: 'Test.', systemPrompt: 'Promp
 const manager: Agent = { name: 'Manager', role: 'Manager.', runtimeConfig: { model: 'fast', effort: 'off' }, tools: ['read'] };
 
 function build(dir: string): { orc: Orquestrator; server: FastifyInstance } {
-  const sandbox = new PathSandbox(dir);
-  const orc = new Orquestrator({
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
+  const orc = createTestOrquestrator({
+    ...createTestPersistence(dir),
     agents: [{ ...agent }, { ...manager }],
     piClient: new PiAgentClient(makeRunner([]), '', ['read'], MODELS, 60),
     models: MODELS,
@@ -50,7 +45,7 @@ describe('API route integration (F8.T1/T2)', () => {
   afterEach(async () => {
     await server.close();
     orc.shutdown();
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
+    removeTestInstallation(dir);
   });
 
   it('GET /health returns operational telemetry', async () => {
@@ -221,7 +216,7 @@ describe('API route integration (F8.T1/T2)', () => {
     // Unknown task → 404.
     expect((await server.inject({ method: 'GET', url: '/api/tasks/task_nope' })).statusCode).toBe(404);
     // Artifact filename traversal → 400 (strict regex).
-    const id = orc.createRootTask('t', 'agent-tester').taskId;
+    const id = orc.createRootTask('t', 'inbox').taskId;
     const trav = await server.inject({ method: 'GET', url: `/api/tasks/${id}/artifacts/..%2f..%2fetc` });
     expect([400, 404]).toContain(trav.statusCode);
     // Oversized attachment → 413.
@@ -288,17 +283,18 @@ describe('API route integration (F8.T1/T2)', () => {
       url: '/api/settings',
       payload: {
         agent: 'codex',
-        providers: [{ name: 'fast', provider: 'deepseek', modelId: 'm', apiKey: 'sk-1234567890abcd', enabled: true }],
+        appearance: { theme: 'dark' },
+        providers: [{ name: 'fast', provider: 'deepseek', modelId: 'm', apiKey: 'ABCD1111WXYZ', enabled: true }],
       },
     });
     expect(patch.statusCode).toBe(200);
     const body = patch.json();
     expect(body.agent).toBe('codex');
     // Key mascarada na resposta, nunca em claro.
-    expect(body.providers[0].apiKey).not.toContain('567890');
-    expect(body.providers[0].apiKey).toContain('*');
+    expect(body.providers[0].apiKey).toBe('ABCD****WXYZ');
+    expect(body.appearance.theme).toBe('dark');
     // Hot-apply do agent default no orquestrator.
-    expect(orc.resolveRuntimeConfig(orc.createRootTask('t', 'agent-tester')).agent).toBe('codex');
+    expect(orc.resolveRuntimeConfig(orc.createRootTask('t', 'inbox')).agent).toBe('codex');
 
     // Envio em branco preserva a key existente (persistida sem mascarar).
     const preserve = await server.inject({
@@ -310,23 +306,15 @@ describe('API route integration (F8.T1/T2)', () => {
 
     await server.close();
     orc.shutdown();
-    // Restart: novo server no mesmo dataDir enxerga o estado persistido.
-    const sandbox2 = new PathSandbox(dir);
-    const orc2 = new Orquestrator({
-      eventStore: new EventStore(sandbox2),
-      snapshotStore: new SnapshotStore(sandbox2),
-      taskFileStore: new TaskFileStore(sandbox2),
-      sandbox: sandbox2,
-      agents: [agent, manager],
-      piClient: new PiAgentClient(makeRunner([]), '', ['read'], MODELS, 60),
-      models: MODELS,
-    }, { stopWhenWaiting: true });
-    const server2 = buildServer(orc2);
-    const reread = await (await server2.inject({ method: 'GET', url: '/api/settings' })).json();
+    orc = await createOrquestrator({ ...loadConfig(), databaseUrl: testDatabaseUrl(dir), dataDir: dir }, { stopWhenWaiting: true });
+    server = buildServer(orc);
+    const reread = (await server.inject({ method: 'GET', url: '/api/settings' })).json();
     expect(reread.agent).toBe('codex');
-    expect(reread.providers[0].apiKey).toContain('*');
-    await server2.close();
-    orc2.shutdown();
+    expect(reread.appearance.theme).toBe('dark');
+    expect(reread.providers[0].apiKey).toBe('ABCD****WXYZ');
+    const pending = await server.inject({ method: 'POST', url: '/api/tasks', payload: { title: 'Aguardar', message: 'Aguardar' } });
+    expect(pending.statusCode).toBe(201);
+    expect(pending.json().metadata.runtimeConfig.agent).toBe('codex');
   });
 });
 
@@ -343,7 +331,7 @@ describe('API auth (F8.T2, opt-in)', () => {
   afterEach(async () => {
     await server.close();
     if (saved === undefined) delete process.env.SWARM_AUTH_TOKEN; else process.env.SWARM_AUTH_TOKEN = saved;
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
+    removeTestInstallation(dir);
   });
 
   it('blocks /api without a valid bearer token and allows it with one; /health stays open', async () => {
@@ -378,7 +366,7 @@ describe('Codex auth routes (F1.3)', () => {
     if (server) await server.close();
     if (savedBin === undefined) delete process.env.SWARM_CODEX_BIN; else process.env.SWARM_CODEX_BIN = savedBin;
     if (savedDelay === undefined) delete process.env.SWARM_FAKE_CODEX_DELAY_MS; else process.env.SWARM_FAKE_CODEX_DELAY_MS = savedDelay;
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
+    removeTestInstallation(dir);
   });
 
   it('apiKey login writes auth.json (0600) and status reports logged in without leaking the key', async () => {

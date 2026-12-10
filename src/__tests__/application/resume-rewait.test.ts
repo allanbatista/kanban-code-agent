@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { Orquestrator } from '../../application/orquestrator.js';
+import type { Orquestrator } from '../../application/orquestrator.js';
 import { TASK_STATUS } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
 import type { AgentRunResult, AgentRunner, AgentRunConfig } from '../../application/pi-client.js';
-import { createPiClientWithRunner, createDeps } from '../_helpers/orquestrator-fixture.js';
+import { createPiClientWithRunner, createDeps, createTestOrquestrator, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 
 const managerAgent: Agent = { name: 'Manager', role: 'mgr', runtimeConfig: { model: 'fast', effort: 'off' }, tools: ['read'] };
 const workerAgent: Agent = { name: 'Worker', role: 'wrk', runtimeConfig: { model: 'fast', effort: 'off' }, tools: ['read'] };
@@ -57,12 +57,11 @@ function waitForReview(orc: Orquestrator, task: { status: string }): Promise<voi
 
 describe('Manager resume when re-waiting on already-settled subtasks', () => {
   let dir: string;
-  let cleanup: () => void;
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'rewait-')); cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} }; });
-  afterEach(() => cleanup());
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'rewait-')); });
+  afterEach(() => removeTestInstallation(dir));
 
   it('resumes to REVIEW instead of stalling in WAITING', async () => {
-    const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(rewaitRunner()), [managerAgent, workerAgent]));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(rewaitRunner()), [managerAgent, workerAgent]));
     const parent = orc.createRootTask('Parent', 'Manager');
 
     await waitForReview(orc, parent);

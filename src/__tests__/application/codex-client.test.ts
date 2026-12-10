@@ -50,6 +50,7 @@ function buildCodexClient(dir: string, variant: string, captured: Captured): Cod
   return new CodexAgentClient('', ['read'], MODELS, 60, {
     codexHome: `${dir}/codexhome`,
     dataDir: dir,
+    installationId: dir,
     spawn: makeSpawn(variant, captured),
   });
 }

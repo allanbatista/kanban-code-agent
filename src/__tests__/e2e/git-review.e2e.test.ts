@@ -8,7 +8,7 @@ import { Orquestrator } from '../../application/orquestrator.js';
 import type { AgentRunner } from '../../application/pi-client.js';
 import { AGENTS } from '../../infrastructure/agents/index.js';
 import { buildAndListen } from '../_helpers/e2e-server.js';
-import { createDeps, createPiClientWithRunner } from '../_helpers/orquestrator-fixture.js';
+import { createDeps, createPiClientWithRunner, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { completedDecision, waitingDecision } from '../_helpers/mock-agent.js';
 
 const projects = ['app', 'docs'];
@@ -78,7 +78,7 @@ describe('revisão Git pela API', () => {
     try {
       for (const slug of projects) {
         expect((await request('/api/projects', 'POST', { name: slug, slug, gitUrl: pathToFileURL(base[slug]!).href, defaultBranch: 'main' })).status).toBe(201);
-        const mirror = join(data, '.swarm', 'projects', slug, 'repo.git');
+        const mirror = orc.workspace.mirrorDir(slug);
         git(dir, 'clone', '--mirror', base[slug]!, mirror);
         const legacy = join(dir, 'legacy-' + slug);
         git(mirror, 'worktree', 'add', '-b', 'kca/legacy', legacy, 'main');
@@ -136,6 +136,7 @@ describe('revisão Git pela API', () => {
     } finally {
       orc.shutdown();
       await server.close();
+      removeTestInstallation(join(dir, 'data'));
       rmSync(dir, { recursive: true, force: true });
       vi.unstubAllEnvs();
     }
@@ -196,6 +197,7 @@ describe('revisão Git pela API', () => {
     } finally {
       orc.shutdown();
       await server.close();
+      removeTestInstallation(join(dir, 'data'));
       rmSync(dir, { recursive: true, force: true });
       vi.unstubAllEnvs();
     }
@@ -246,6 +248,7 @@ describe('revisão Git pela API', () => {
     } finally {
       orc.shutdown();
       await server.close();
+      removeTestInstallation(join(dir, 'data'));
       rmSync(dir, { recursive: true, force: true });
     }
   }, 16000);
@@ -277,7 +280,7 @@ describe('revisão Git pela API', () => {
       }, { timeout: 5000 });
       const privateHeads: Record<string, string> = {};
       for (const slug of projects) {
-        const mirror = join(data, '.swarm', 'projects', slug, 'repo.git');
+        const mirror = orc.workspace.mirrorDir(slug);
         const tree = join(dir, 'private-' + slug);
         git(mirror, 'worktree', 'add', tree, 'main');
         writeFileSync(join(tree, 'private'), 'alteração privada');
@@ -289,7 +292,7 @@ describe('revisão Git pela API', () => {
       }
       expect((await post(path + '/approve', approval)).status).toBe(200);
       for (const slug of projects) {
-        const mirror = join(data, '.swarm', 'projects', slug, 'repo.git');
+        const mirror = orc.workspace.mirrorDir(slug);
         expect(git(mirror, 'rev-parse', 'refs/heads/main')).toBe(privateHeads[slug]);
         expect(git(mirror, 'rev-parse', 'refs/remotes/origin/main')).toBe(approval.candidate[slug]);
         expect(git(remotes[slug]!, 'rev-parse', 'main')).toBe(approval.candidate[slug]);
@@ -299,6 +302,7 @@ describe('revisão Git pela API', () => {
     } finally {
       orc.shutdown();
       await server.close();
+      removeTestInstallation(join(dir, 'data'));
       rmSync(dir, { recursive: true, force: true });
     }
   });

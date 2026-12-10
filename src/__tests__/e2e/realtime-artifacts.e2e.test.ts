@@ -1,20 +1,14 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createTestPersistence, removeTestInstallation, testDatabaseUrl, waitForStatus } from '../_helpers/orquestrator-fixture.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { FastifyInstance } from 'fastify';
-
-// Node 24 ships a global, browser-style WebSocket client (EventTarget API) — no
-// need to depend on the `ws` package for the client side of the e2e.
-const WS = (globalThis as { WebSocket: new (url: string) => any }).WebSocket;
+import type { AttachmentRef, TaskChatMessage, TaskMetadata } from '../../domain/task.js';
+import { queryTestDatabase } from '../_helpers/postgres.js';
 
 import { Orquestrator } from '../../application/orquestrator.js';
 import { PiAgentClient } from '../../application/pi-client.js';
 import type { AgentRunner } from '../../application/pi-client.js';
-import { EventStore } from '../../infrastructure/persistence/event-store.js';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../../infrastructure/persistence/task-file-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
 import { TASK_STATUS } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
 import { completedDecision } from '../_helpers/mock-agent.js';
@@ -36,52 +30,92 @@ const artifactRunner: AgentRunner = {
   },
 };
 
-function open(ws: any): Promise<void> {
-  return new Promise((resolve) => ws.addEventListener('open', () => resolve(), { once: true }));
+async function wsReplay(url: string, sinceSeq: number, taskId?: string): Promise<number[]> {
+  const ws = new WebSocket(url);
+  const seqs: number[] = [];
+  let subscribed = false;
+  try {
+    return await new Promise<number[]>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Sem estado final no replay WS')), 4000);
+      ws.addEventListener('error', () => { clearTimeout(timeout); reject(new Error('Conexão WS encerrada')); });
+      ws.addEventListener('message', ({ data }) => {
+        const frame = JSON.parse(String(data));
+        if (frame.type === 'event') seqs.push(frame.event.seq);
+        if (frame.type !== 'state') return;
+        if (!subscribed) {
+          subscribed = true;
+          ws.send(JSON.stringify({ type: 'subscribe', sinceSeq, taskId }));
+        } else {
+          clearTimeout(timeout);
+          resolve(seqs);
+        }
+      });
+    });
+  } finally {
+    ws.close();
+  }
 }
-function nextMessage(ws: any): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('ws message timeout')), 3000);
-    ws.addEventListener('message', (ev: { data: string }) => { clearTimeout(t); resolve(JSON.parse(ev.data)); }, { once: true });
-  });
-}
-function collectMessages(ws: any, ms: number): Promise<any[]> {
-  return new Promise((resolve) => {
-    const msgs: any[] = [];
-    const onMsg = (ev: { data: string }) => msgs.push(JSON.parse(ev.data));
-    ws.addEventListener('message', onMsg);
-    setTimeout(() => { ws.removeEventListener('message', onMsg); resolve(msgs); }, ms);
-  });
+
+async function sseReplay(baseUrl: string, cursor: number, taskId?: string): Promise<number[]> {
+  const url = baseUrl + '/api/events' + (taskId ? '/' + taskId : '');
+  const response = await fetch(url, { headers: { 'Last-Event-ID': String(cursor) }, signal: AbortSignal.timeout(4000) });
+  expect(response.status).toBe(200);
+  const stream = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let frames = '';
+  try {
+    while (!frames.includes('event: state\n')) {
+      const next = await stream.read();
+      if (next.done) throw new Error('Sem estado final no replay SSE');
+      frames += next.value;
+    }
+    return Array.from(frames.matchAll(/^id: (\d+)$/gm), ([, id]) => Number(id));
+  } finally {
+    await stream.cancel();
+  }
 }
 
 describe('E2E: realtime catch-up + artifacts + attachments', () => {
   let dir: string;
-  let server: FastifyInstance;
   let orquestrator: Orquestrator;
   let baseUrl: string;
   let wsUrl: string;
   let close: () => Promise<void>;
 
-  beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'e2e-rt-'));
-    const sandbox = new PathSandbox(dir);
-    const piClient = new PiAgentClient(artifactRunner, '', ['write'], TEST_MODELS, 60);
+  async function start(runner: AgentRunner = artifactRunner) {
     orquestrator = new Orquestrator({
-      eventStore: new EventStore(sandbox),
-      snapshotStore: new SnapshotStore(sandbox),
-      taskFileStore: new TaskFileStore(sandbox),
-      sandbox,
-      agents: [engineer],
-      piClient,
+      ...createTestPersistence(dir),
+      agents: [engineer, { ...engineer, name: 'Manager' }],
+      piClient: new PiAgentClient(runner, '', ['write'], TEST_MODELS, 60),
       models: TEST_MODELS,
     });
-    ({ server, baseUrl, wsUrl, close } = await buildAndListen(orquestrator));
+    ({ baseUrl, wsUrl, close } = await buildAndListen(orquestrator));
+  }
+
+  async function restart(runner?: AgentRunner) {
+    await close();
+    orquestrator.shutdown();
+    rmSync(orquestrator.workspace.directory, { recursive: true, force: true });
+    await start(runner);
+  }
+
+  async function json(path: string, method = 'GET', body?: object, status = 200) {
+    const response = await fetch(baseUrl + path, {
+      method, headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    expect(response.status).toBe(status);
+    return response.json();
+  }
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'e2e-rt-'));
+    await start();
   });
 
-  afterAll(async () => {
-    orquestrator.shutdown();
+  afterEach(async () => {
     await close();
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
+    orquestrator.shutdown();
+    removeTestInstallation(dir);
   });
 
   it('serves an agent artifact over HTTP with the right content-type, and blocks traversal', async () => {
@@ -107,59 +141,109 @@ describe('E2E: realtime catch-up + artifacts + attachments', () => {
     expect([400, 403, 404]).toContain(traversal.status);
   });
 
-  it('lets a human attach a file mid-conversation (dep-free base64) and the agent can read it', async () => {
-    const task = orquestrator.createRootTask('Needs file', 'Engineer');
-    await orquestrator.waitUntilSettled(task);
-
-    const content = Buffer.from('dados do usuario').toString('base64');
-    const res = await fetch(`${baseUrl}/api/tasks/${task.taskId}/attachments`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName: 'spec.txt', contentBase64: content, message: 'segue o spec' }),
-    });
-    expect(res.status).toBe(201);
-    const body = await res.json() as { attachment: { path: string; originalName: string } };
-    expect(body.attachment.originalName).toBe('spec.txt');
-
-    const chatRes = await fetch(`${baseUrl}/api/tasks/${task.taskId}/chat`);
-    const chat = await chatRes.json() as { chat: Array<{ attachments?: unknown[]; text?: string }> };
-    const withAttachment = chat.chat.find((m) => m.attachments && m.attachments.length > 0);
-    expect(withAttachment).toBeDefined();
+  it('entrega os bytes dos anexos e artefatos de cada tarefa ao agente em um novo workspace', async () => {
+    const reader: AgentRunner = {
+      async run(config) {
+        const reference = config.prompt.match(/ attachments=(\S+)/)?.[1];
+        if (!reference) throw new Error('O prompt omitiu a referência ao anexo');
+        const attachment = readFileSync(join(config.cwd, reference)).toString('hex');
+        const artifact = config.prompt.match(/ artifacts=(\S+)/)?.[1];
+        let text = attachment;
+        if (artifact) {
+          text += '/' + readFileSync(join(config.cwd, artifact)).toString('hex');
+        } else {
+          const create = config.customTools!.find((tool) => tool.name === 'create_artifact')!;
+          await create.execute({ fileName: 'saida.md', content: attachment, description: 'Amostra lida', file_type: 'markdown' });
+        }
+        return { output: completedDecision(text), stats: {} };
+      },
+    };
+    const ids: string[] = [];
+    const markers = ['00ff420a', '00417f0a'];
+    for (const hex of markers) {
+      const task = await json('/api/tasks', 'POST', { title: hex, message: 'Ler a amostra' }, 201);
+      ids.push(task.taskId);
+      const path = '/api/tasks/' + task.taskId;
+      const { attachment } = await json(path + '/attachments', 'POST', {
+        fileName: 'amostra.bin', contentBase64: Buffer.from(hex, 'hex').toString('base64'), message: 'Analisar os bytes',
+      }, 201) as { attachment: AttachmentRef };
+      expect(attachment).toMatchObject({ originalName: 'amostra.bin', sizeBytes: 4 });
+      const { metadata } = await json(path) as { metadata: TaskMetadata };
+      expect(metadata).toMatchObject({
+        chatFile: path + '/chat', artifactsFile: path + '/artifacts',
+        attachmentsDir: '.kanban/' + task.taskId + '/attachments', artifactsDir: '.kanban/' + task.taskId + '/artifacts',
+      });
+      expect(attachment.path).toContain(metadata.attachmentsDir + '/');
+      const { chat } = await json(metadata.chatFile) as { chat: TaskChatMessage[] };
+      expect(chat.at(-1)?.attachments).toEqual([attachment]);
+    }
+    await restart(reader);
+    for (const [index, id] of ids.entries()) {
+      const path = '/api/tasks/' + id;
+      await json(path, 'PATCH', { assignedTo: 'manager' });
+      await waitForStatus(orquestrator, orquestrator.tasks.get(id)!, 'REVIEW');
+      const artifact = await fetch(baseUrl + path + '/artifacts/saida.md');
+      expect(artifact.status).toBe(200);
+      expect(await artifact.text()).toBe(markers[index]);
+    }
+    const path = '/api/tasks/' + ids[0];
+    await json(path + '/artifacts/saida.md', 'PUT', { content: 'rev2\n' });
+    const control = await json('/api/tasks', 'POST', { title: 'Controle', message: 'Sem artefato' }, 201);
+    await restart(reader);
+    const artifact = await fetch(baseUrl + path + '/artifacts/saida.md');
+    expect(artifact.headers.get('content-type')).toContain('text/markdown');
+    expect(await artifact.text()).toBe('rev2\n');
+    expect((await json(path + '/artifacts')).artifacts).toEqual([expect.objectContaining({ sizeBytes: 5 })]);
+    expect((await fetch(baseUrl + '/api/tasks/' + control.taskId + '/artifacts/saida.md')).status).toBe(404);
+    const sql = testDatabaseUrl(dir);
+    expect(queryTestDatabase(sql, `SELECT task_id, kind, encode(content, 'hex') AS bytes
+      FROM swarm_files ORDER BY task_id, kind`)).toEqual([
+      { task_id: ids[0], kind: 'artifact', bytes: '726576320a' },
+      { task_id: ids[0], kind: 'attachment', bytes: markers[0] },
+      { task_id: ids[1], kind: 'artifact', bytes: Buffer.from(markers[1]).toString('hex') },
+      { task_id: ids[1], kind: 'attachment', bytes: markers[1] },
+    ]);
+    await json(path + '/retry', 'POST');
+    await waitForStatus(orquestrator, orquestrator.tasks.get(ids[0])!, 'REVIEW');
+    expect((await json(path + '/chat')).chat).toContainEqual(expect.objectContaining({ text: '00ff420a/726576320a' }));
   });
 
-  it('delivers events over WS with monotonic seq and catches up missed events on reconnect (sinceSeq)', async () => {
-    // Connect and read the initial state message (carries the seq cursor).
-    const ws1 = new WS(wsUrl);
-    await open(ws1);
-    const state = await nextMessage(ws1);
-    expect(state.type).toBe('state');
-    expect(state.schemaVersion).toBe(1);
-    const cursor: number = state.seq;
+  it('retoma as sequências globais e por família nos dois protocolos e conserva a família arquivada no banco', async () => {
+    const root = orquestrator.createRootTask('Raiz', 'inbox');
+    const child = orquestrator.spawnSubtask(root, 'Engineer', 'Filha', 'Trabalho');
+    orquestrator.cancelTask(child.taskId);
+    const other = orquestrator.createRootTask('Independente', 'inbox');
+    orquestrator.createArtifact(child, 'filha.txt', 'f7\n', 'Entrega da filha', 'text');
+    expect((await json('/api/tasks/' + root.taskId)).subtaskIds).toEqual([child.taskId]);
+    expect((await json('/api/report/graph')).edges).toContainEqual(expect.objectContaining({ source: root.taskId, target: child.taskId }));
 
-    // Create a task while connected → expect event frames with increasing seq.
-    const live = collectMessages(ws1, 400);
-    orquestrator.createRootTask('Live one', 'Engineer');
-    const frames = await live;
-    const eventFrames = frames.filter((m) => m.type === 'event');
-    expect(eventFrames.length).toBeGreaterThan(0);
-    const seqs = eventFrames.map((m) => m.event.seq);
-    expect(seqs).toEqual([...seqs].sort((a, b) => a - b)); // strictly ordered by seq
-    const lastApplied = Math.max(cursor, ...seqs);
-    ws1.close();
-
-    // Disconnected: create another task — its events are "missed".
-    const missedTask = orquestrator.createRootTask('Missed while away', 'Engineer');
-
-    // Reconnect with sinceSeq → server replays the missed events.
-    const ws2 = new WS(wsUrl);
-    await open(ws2);
-    const catchUp = collectMessages(ws2, 500);
-    ws2.send(JSON.stringify({ type: 'subscribe', sinceSeq: lastApplied }));
-    const replayed = await catchUp;
-    const replayedCreate = replayed.find(
-      (m) => m.type === 'event' && m.event.type === 'TASK_CREATED' && m.event.taskId === missedTask.taskId,
-    );
-    expect(replayedCreate).toBeDefined();
-    ws2.close();
+    const cursor = orquestrator.latestSeq;
+    expect(await wsReplay(wsUrl, cursor)).toEqual([]);
+    expect(await sseReplay(baseUrl, cursor)).toEqual([]);
+    for (const [id, name, hex] of [[root.taskId, 'raiz.bin', '00a6'], [other.taskId, 'outra.bin', '42'], [child.taskId, 'filha.bin', '46']]) {
+      await json('/api/tasks/' + id + '/attachments', 'POST', {
+        fileName: name, contentBase64: Buffer.from(hex, 'hex').toString('base64'),
+      }, 201);
+    }
+    await restart();
+    for (const [id, offsets] of [[undefined, [1, 2, 3]], [root.taskId, [1, 3]], [other.taskId, [2]]] as const) {
+      const expected = offsets.map((offset) => cursor + offset);
+      expect(await wsReplay(wsUrl, cursor, id)).toEqual(expected);
+      expect(await sseReplay(baseUrl, cursor, id)).toEqual(expected);
+    }
+    await json('/api/tasks/' + root.taskId, 'DELETE');
+    expect((await json('/api/tasks/archive', 'POST', { status: 'CANCELLED' })).archived).toEqual([root.taskId]);
+    await restart();
+    expect((await json('/api/tasks')).tasks.map(({ taskId }: { taskId: string }) => taskId)).toEqual([other.taskId]);
+    for (const id of [root.taskId, child.taskId]) await json('/api/tasks/' + id, 'GET', undefined, 404);
+    expect((await json('/api/report/summary')).totalTasks).toBe(1);
+    const sql = testDatabaseUrl(dir);
+    expect(queryTestDatabase(sql, `SELECT record->'payload'->'archivedTaskIds' AS ids FROM swarm_events
+      WHERE record->>'type' = 'TASK_ARCHIVED'`)).toEqual([{ ids: [root.taskId, child.taskId] }]);
+    expect(queryTestDatabase(sql, `SELECT task_id, original_name, encode(content,'hex') AS bytes FROM swarm_files`))
+      .toEqual(expect.arrayContaining([
+        { task_id: root.taskId, original_name: 'raiz.bin', bytes: '00a6' },
+        { task_id: child.taskId, original_name: 'filha.txt', bytes: '66370a' },
+      ]));
   });
 });

@@ -2,11 +2,10 @@ import { describe, it, expect, afterEach } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import { createServer } from '../../infrastructure/api/http-server.js';
 import { createLogger } from '../../infrastructure/logging/logger.js';
-import { Orquestrator } from '../../application/orquestrator.js';
 import { TASK_STATUS, SWARM_EVENT_TYPE } from '../../domain/types.js';
-import { createDeps, createPiClient } from '../_helpers/orquestrator-fixture.js';
+import { createDeps, createPiClient, createTestOrquestrator, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 import { completedDecision } from '../_helpers/mock-agent.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -21,14 +20,14 @@ describe('WebSocket event stream', () => {
 
   afterEach(() => {
     for (const dir of dirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      removeTestInstallation(dir);
     }
   });
 
   it('pushes each recorded task event immediately with current task metadata', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ws-'));
     dirs.push(dir);
-    const orc = new Orquestrator(createDeps(dir, createPiClient([completedDecision('done')])));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClient([completedDecision('done')])));
     const app = createServer(orc, createLogger('test', 'fatal'));
     await app.listen({ port: 0, host: '127.0.0.1' });
     const { port } = app.server.address() as AddressInfo;

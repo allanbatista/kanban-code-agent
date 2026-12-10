@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -8,13 +8,13 @@ process.env.SWARM_RETRY_BASE_DELAY_MS = '10';
 process.env.SWARM_MAX_TASK_RETRIES = '2';
 process.env.SWARM_MAX_TECHNICAL_RETRIES = '1';
 
-import { INBOX_AGENT, Orquestrator } from '../../application/orquestrator.js';
+import { INBOX_AGENT } from '../../application/orquestrator.js';
 import { Task } from '../../domain/task.js';
+import { queryTestDatabase } from '../_helpers/postgres.js';
 import { TASK_STATUS, SWARM_EVENT_TYPE, WAIT_GROUP_MODE, WAIT_GROUP_STATUS } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
 import { RunCancelledError, type AgentRunResult, type AgentRunner, type AgentRunConfig, type PiAgentClient } from '../../application/pi-client.js';
-import type { SwarmEvent } from '../../domain/events.js';
-import type { TaskMetadata, AgentDecision } from '../../domain/task.js';
+import type { TaskMetadata } from '../../domain/task.js';
 import type { OrquestratorDeps } from '../../application/orquestrator.js';
 
 import {
@@ -31,6 +31,9 @@ import {
   createPiClient,
   createPiClientWithRunner,
   createDeps,
+  createTestOrquestrator,
+  removeTestInstallation,
+  testDatabaseUrl,
   waitForStatus,
   getEvents,
   findEvent,
@@ -42,17 +45,13 @@ import {
 
 describe('Orquestrator', () => {
   let dir: string;
-  let cleanup: () => void;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'orc-'));
-    cleanup = () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    };
   });
 
   afterEach(() => {
-    cleanup();
+    removeTestInstallation(dir);
   });
 
   // -------------------------------------------------------------------
@@ -62,7 +61,7 @@ describe('Orquestrator', () => {
     it('creates with default options', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(orc.agents.has('agent-tester')).toBe(true);
       expect(orc.tasks.size).toBe(0);
@@ -72,7 +71,7 @@ describe('Orquestrator', () => {
     it('loads empty state', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(orc.tasks.size).toBe(0);
       expect(getEvents(orc)).toEqual([]);
@@ -81,7 +80,7 @@ describe('Orquestrator', () => {
     it('returns agent names', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(orc.getAgentNames()).toEqual(['agent-tester']);
     });
@@ -94,7 +93,7 @@ describe('Orquestrator', () => {
         deep: { provider: 'custom', modelId: 'custom-deep-model', description: 'deep desc' },
       };
       const deps = { ...createDeps(dir, client), models: customModels };
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
       const task = orc.createRootTask('Test', 'agent-tester');
       const metadata = orc.toMetadata(task);
 
@@ -110,7 +109,7 @@ describe('Orquestrator', () => {
     it('creates task with correct fields', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Minha tarefa', 'agent-tester');
 
@@ -125,7 +124,7 @@ describe('Orquestrator', () => {
     it('emits TASK_CREATED event', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Tarefa', 'agent-tester');
       const events = getEvents(orc);
@@ -138,7 +137,7 @@ describe('Orquestrator', () => {
     it('emits PROJECT_CREATED and TASK_PROJECT_LINKED events', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const project = orc.createProject({ name: 'App', slug: 'app' });
       const task = orc.createRootTask('Tarefa', 'agent-tester', undefined, [], undefined, [project.slug]);
@@ -151,7 +150,7 @@ describe('Orquestrator', () => {
     it('rejects unknown projectIds', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(() => orc.createRootTask('Tarefa', 'agent-tester', undefined, [], undefined, ['missing']))
         .toThrow('Projeto missing não encontrado');
@@ -160,7 +159,7 @@ describe('Orquestrator', () => {
     it('throws for unknown agent', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(() => orc.createRootTask('Tarefa', 'unknown-agent')).toThrow('Agente');
     });
@@ -168,7 +167,7 @@ describe('Orquestrator', () => {
     it('schedules task for execution', () => {
       const client = createPiClient([completedDecision()]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Tarefa', 'agent-tester');
       expect(task.status).toBe(TASK_STATUS.QUEUED);
@@ -185,7 +184,7 @@ describe('Orquestrator', () => {
           };
         },
       };
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
 
       const task = orc.createRootTask('Tarefa', 'agent-tester');
 
@@ -198,7 +197,7 @@ describe('Orquestrator', () => {
     it('accepts runtimeConfig', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Tarefa', 'agent-tester', { model: 'deep', effort: 'high' });
       expect(task.runtimeConfig).toEqual({ model: 'deep', effort: 'high' });
@@ -220,7 +219,7 @@ describe('Orquestrator', () => {
           };
         },
       };
-      const orc = new Orquestrator(
+      const orc = createTestOrquestrator(
         createDeps(dir, createPiClientWithRunner(runner)),
         { maxConcurrentRuns: 1 },
       );
@@ -241,7 +240,7 @@ describe('Orquestrator', () => {
           });
         },
       };
-      const orc = new Orquestrator(
+      const orc = createTestOrquestrator(
         createDeps(dir, createPiClientWithRunner(runner)),
         { runTimeoutMs: 20, maxConcurrentRuns: 1 },
       );
@@ -260,7 +259,7 @@ describe('Orquestrator', () => {
     it('creates subtask with parentId', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const parent = orc.createRootTask('Parent', 'agent-tester');
       const subtask = orc.spawnSubtask(parent, 'agent-tester', 'Sub', 'Faca algo');
@@ -271,7 +270,7 @@ describe('Orquestrator', () => {
     });
 
     it('subtask inherits parent agent via create_subtask, override respected', async () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', 'agent-tester', { agent: 'codex' });
       const create = orc.buildAgentTools(parent, true).find((tool) => tool.name === 'create_subtask');
       if (!create) throw new Error('parent sem create_subtask');
@@ -284,7 +283,7 @@ describe('Orquestrator', () => {
     });
 
     it('create_subtask enforces maxSubtasksPerTask=10 counting real children (rejects the 11th, across runs)', async () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', 'agent-tester');
       const create = orc.buildAgentTools(parent, true).find((tool) => tool.name === 'create_subtask');
       if (!create) throw new Error('parent sem create_subtask');
@@ -309,7 +308,7 @@ describe('Orquestrator', () => {
     });
 
     it('resolveRuntimeConfig applies defaultAgent option, task overrides', () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])), { defaultAgent: 'codex' });
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])), { defaultAgent: 'codex' });
       const base = orc.createRootTask('Base', 'agent-tester');
       expect(orc.resolveRuntimeConfig(base).agent).toBe('codex');
 
@@ -320,7 +319,7 @@ describe('Orquestrator', () => {
     it('inherits projectIds from parent', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
       orc.createProject({ name: 'App', slug: 'app' });
       orc.createProject({ name: 'API', slug: 'api' });
 
@@ -334,7 +333,7 @@ describe('Orquestrator', () => {
     it('increments depth correctly', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const root = orc.createRootTask('Root', 'agent-tester');
       const child = orc.spawnSubtask(root, 'agent-tester', 'Child', 'msg');
@@ -347,7 +346,7 @@ describe('Orquestrator', () => {
     it('prevents subtask from terminal parent', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const parent = orc.createRootTask('Parent', 'agent-tester');
       parent.status = TASK_STATUS.COMPLETED;
@@ -358,7 +357,7 @@ describe('Orquestrator', () => {
     it('throws at max depth', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps, { resetState: true });
+      const orc = createTestOrquestrator(deps, { resetState: true });
 
       // Create a task at max depth
       const task = orc.createRootTask('MaxDepth', 'agent-tester');
@@ -418,7 +417,7 @@ describe('Orquestrator', () => {
           };
         },
       };
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
       const root = orc.createRootTask(
         'crie 4 substasks que cada subtasks e cada task gere de forma aleatória entre 1 e 5 subtasks com o objetivo de cada uma dessas tasks gerar uma mensagem motivacional com até 32 palavras.',
         'agent-tester',
@@ -441,7 +440,7 @@ describe('Orquestrator', () => {
 
   describe('subtask validation', () => {
     it('requests validation on the original subtask without creating a retry task', () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', INBOX_AGENT);
       const subtask = orc.spawnSubtask(parent, 'agent-tester', 'Sub original', 'msg');
       subtask.status = TASK_STATUS.COMPLETED;
@@ -464,7 +463,7 @@ describe('Orquestrator', () => {
     });
 
     it('continues the same subtask from validation', () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', INBOX_AGENT);
       const subtask = orc.spawnSubtask(parent, 'agent-tester', 'Sub original', 'msg');
       orc.requestSubtaskValidation(parent, subtask.taskId, 'Refaca sem resposta generica.');
@@ -481,7 +480,7 @@ describe('Orquestrator', () => {
     });
 
     it('cancels the same subtask from validation', () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', INBOX_AGENT);
       const subtask = orc.spawnSubtask(parent, 'agent-tester', 'Sub original', 'msg');
       orc.requestSubtaskValidation(parent, subtask.taskId, 'Nao atende ao contrato.');
@@ -498,7 +497,7 @@ describe('Orquestrator', () => {
     });
 
     it('exposes validation tools for direct subtasks', async () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', INBOX_AGENT);
       const subtask = orc.spawnSubtask(parent, 'agent-tester', 'Sub original', 'msg');
       subtask.status = TASK_STATUS.COMPLETED;
@@ -527,7 +526,7 @@ describe('Orquestrator', () => {
     it('PENDING -> QUEUED -> RUNNING -> COMPLETED', async () => {
       const client = createPiClient([completedDecision('Sucesso!')]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('State Machine', 'agent-tester');
 
@@ -569,7 +568,7 @@ describe('Orquestrator', () => {
         },
         { task_2: gate, task_3: gate },
       );
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
       const parent = orc.createRootTask('Parent WAIT_ALL', 'agent-tester');
       const subA = orc.spawnSubtask(parent, 'agent-tester', 'Sub A', 'msg A');
       const subB = orc.spawnSubtask(parent, 'agent-tester', 'Sub B', 'msg B');
@@ -600,7 +599,7 @@ describe('Orquestrator', () => {
         },
         { task_2: gate, task_3: gate },
       );
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
       const parent = orc.createRootTask('Parent guard', 'agent-tester');
       orc.spawnSubtask(parent, 'agent-tester', 'Sub A', 'A');
       orc.spawnSubtask(parent, 'agent-tester', 'Sub B', 'B');
@@ -644,7 +643,7 @@ describe('Orquestrator', () => {
         },
         { task_2: gate, task_3: gate, task_4: gate, task_5: gate },
       );
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
       const parent = orc.createRootTask('Parent mixed', 'agent-tester');
       const grupoA = orc.spawnSubtask(parent, 'agent-tester', 'Grupo 1', 'g1');
       const grupoB = orc.spawnSubtask(parent, 'agent-tester', 'Grupo 2', 'g2');
@@ -685,7 +684,7 @@ describe('Orquestrator', () => {
     it('returns direct children only', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const parent = orc.createRootTask('Parent', 'agent-tester');
       const child = orc.spawnSubtask(parent, 'agent-tester', 'Child', 'msg');
@@ -703,7 +702,7 @@ describe('Orquestrator', () => {
     it('returns empty for leaf tasks', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const leaf = orc.createRootTask('Leaf', 'agent-tester');
       expect(orc.getSubtasks(leaf)).toEqual([]);
@@ -717,7 +716,7 @@ describe('Orquestrator', () => {
     it('returns correct TaskMetadata', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Meta Task', 'agent-tester');
       const meta = orc.toMetadata(task);
@@ -734,7 +733,7 @@ describe('Orquestrator', () => {
     });
 
     it('includes subtaskIds so the UI can rebuild the subtask tree over WS', () => {
-      const orc = new Orquestrator(createDeps(dir, createPiClient([])));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClient([])));
       const parent = orc.createRootTask('Parent', 'agent-tester');
       const sub = orc.spawnSubtask(parent, 'agent-tester', 'Sub', 'msg');
 
@@ -744,7 +743,7 @@ describe('Orquestrator', () => {
     it('with depth=maxDepth shows canCreateSubtasks=false', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Deep', 'agent-tester');
       // Depth is 0, maxDepth is 5: can create subtasks
@@ -770,7 +769,7 @@ describe('Orquestrator', () => {
     it('drains queue and reverts running tasks to PENDING', async () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Pre-shutdown', 'agent-tester');
 
@@ -797,7 +796,7 @@ describe('Orquestrator', () => {
     it('can be called again without error', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       orc.shutdown();
       expect(() => orc.shutdown()).not.toThrow();
@@ -811,7 +810,7 @@ describe('Orquestrator', () => {
     it('persist state, create new Orquestrator, verify tasks loaded', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc1 = new Orquestrator(deps);
+      const orc1 = createTestOrquestrator(deps);
 
       const task = orc1.createRootTask('Survive crash', 'agent-tester');
       orc1.persist();
@@ -819,7 +818,7 @@ describe('Orquestrator', () => {
       orc1.shutdown();
       // Recreate with same directory
       const deps2 = createDeps(dir, createPiClient([]));
-      const orc2 = new Orquestrator(deps2);
+      const orc2 = createTestOrquestrator(deps2);
 
       expect(orc2.tasks.has(task.taskId)).toBe(true);
       const recovered = orc2.tasks.get(task.taskId)!;
@@ -829,7 +828,7 @@ describe('Orquestrator', () => {
     it('replays project projection and task links from events', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc1 = new Orquestrator(deps);
+      const orc1 = createTestOrquestrator(deps);
 
       const project = orc1.createProject({
         name: 'App',
@@ -840,10 +839,9 @@ describe('Orquestrator', () => {
       });
       const task = orc1.createRootTask('Linked', 'agent-tester', undefined, [], undefined, [project.slug]);
       orc1.shutdown();
-      rmSync(join(dir, '.swarm/state.snapshot.json'), { force: true });
-      rmSync(join(dir, '.swarm/projects'), { recursive: true, force: true });
+      expect(queryTestDatabase(testDatabaseUrl(dir), 'DELETE FROM swarm_snapshot RETURNING singleton')).toHaveLength(1);
 
-      const orc2 = new Orquestrator(createDeps(dir, createPiClient([])), { stopWhenWaiting: true });
+      const orc2 = createTestOrquestrator(createDeps(dir, createPiClient([])), { stopWhenWaiting: true });
 
       expect(orc2.getProject('app')?.gitUrl).toBe('https://example.com/app.git');
       expect(orc2.getProject('app')?.devcontainerPath).toBe('.devcontainer/devcontainer.json');
@@ -853,7 +851,7 @@ describe('Orquestrator', () => {
     it('recovered tasks have correct statuses (RUNNING->PENDING)', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc1 = new Orquestrator(deps, { resetState: true });
+      const orc1 = createTestOrquestrator(deps, { resetState: true });
 
       const task = orc1.createRootTask('Running task', 'agent-tester');
 
@@ -871,7 +869,7 @@ describe('Orquestrator', () => {
       orc1.shutdown();
       // Create a new orquestrator from the same state
       const deps2 = createDeps(dir, createPiClient([]));
-      const orc2 = new Orquestrator(deps2);
+      const orc2 = createTestOrquestrator(deps2);
 
       const recovered = orc2.tasks.get(task.taskId)!;
       expect(recovered).toBeDefined();
@@ -888,7 +886,7 @@ describe('Orquestrator', () => {
         ],
         task_2: [completedDecision('sub done')],
       });
-      const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner)));
+      const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner)));
       const parent = orc.createRootTask('Parent', 'agent-tester');
       orc.spawnSubtask(parent, 'agent-tester', 'Sub', 'msg');
       await orc.waitUntilSettled(parent);
@@ -900,8 +898,8 @@ describe('Orquestrator', () => {
       orc.persist();
 
       orc.shutdown();
-      // Restart: events.jsonl stores processedByTaskIds:[], so it must be rebuilt.
-      const orc2 = new Orquestrator(createDeps(dir, createPiClient([])), { stopWhenWaiting: true });
+      // O histórico é imutável. O sucessor reconstrói o consumo usando os grupos de espera.
+      const orc2 = createTestOrquestrator(createDeps(dir, createPiClient([])), { stopWhenWaiting: true });
       const recoveredEvt = getEvents(orc2).find(
         (e) => e.type === SWARM_EVENT_TYPE.TASK_COMPLETED && e.taskId === 'task_2',
       );
@@ -910,13 +908,13 @@ describe('Orquestrator', () => {
   });
 
   // -------------------------------------------------------------------
-  // persist / persistTask
+  // persist
   // -------------------------------------------------------------------
   describe('persist', () => {
     it('persists events to event store and snapshots to snapshot store', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       orc.createRootTask('Persist test', 'agent-tester');
       const events = getEvents(orc);
@@ -925,50 +923,53 @@ describe('Orquestrator', () => {
       orc.shutdown();
       // Reload to verify persistence
       const deps2 = createDeps(dir, createPiClient([]));
-      const orc2 = new Orquestrator(deps2);
+      const orc2 = createTestOrquestrator(deps2);
       const recoveredEvents = getEvents(orc2);
       expect(recoveredEvents.length).toBeGreaterThan(0);
     });
 
-    it('persistTask marks task dirty and saves', () => {
+    it('recupera a alteração de status confirmada pelo usuário', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Dirty', 'agent-tester');
-      task.status = TASK_STATUS.COMPLETED;
-      orc.persistTask(task);
+      orc.cancelTask(task.taskId);
 
       orc.shutdown();
       // Reload
       const deps2 = createDeps(dir, createPiClient([]));
-      const orc2 = new Orquestrator(deps2);
+      const orc2 = createTestOrquestrator(deps2);
       const recovered = orc2.tasks.get(task.taskId)!;
-      expect(recovered.status).toBe(TASK_STATUS.COMPLETED);
+      expect(recovered.status).toBe(TASK_STATUS.CANCELLED);
+      expect(recovered.failureReason).toBe('cancelled_by_user');
     });
   });
 
   // -------------------------------------------------------------------
-  // recordArtifactCreated
+  // createArtifact
   // -------------------------------------------------------------------
-  describe('recordArtifactCreated', () => {
+  describe('createArtifact', () => {
     it('emits ARTIFACT_CREATED event', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Artifact task', 'agent-tester');
-      orc.recordArtifactCreated(task, {
-        description: 'output file',
-        fileType: 'json',
-        path: '/out.json',
-        sizeBytes: 100,
-      });
+      const artifact = orc.createArtifact(task, 'out.json', '{"done":true}', 'output file', 'json');
 
       const events = getEvents(orc);
       const artifactEvent = findEvent(events, SWARM_EVENT_TYPE.ARTIFACT_CREATED, task.taskId);
       expect(artifactEvent).toBeDefined();
-      expect(artifactEvent!.payload?.artifact).toBeDefined();
+      expect(artifactEvent!.payload?.artifact).toEqual(artifact);
+      expect(orc.taskStore.readArtifact(task.taskId, 'out.json')?.toString()).toBe('{"done":true}');
+      const cursor = orc.latestSeq;
+      orc.createArtifact(task, 'out.json', '{"done":true}', 'output file', 'json');
+      expect(orc.latestSeq).toBe(cursor);
+      orc.createArtifact(task, 'out.json', '{}', 'output file', 'json');
+      expect(orc.getEventsSince(cursor).map((event) => event.type)).toEqual(['TASK_UPDATED']);
+      expect(task.artifacts).toEqual([expect.objectContaining({ sizeBytes: 2 })]);
+      expect(orc.taskStore.readArtifact(task.taskId, 'out.json')?.toString()).toBe('{}');
     });
   });
 
@@ -984,7 +985,7 @@ describe('Orquestrator', () => {
         ]),
       ]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Self wait', 'agent-tester');
 
@@ -997,7 +998,7 @@ describe('Orquestrator', () => {
     it('rejects circular wait', async () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       // Create two tasks and set up a circular wait
       const taskA = orc.createRootTask('Task A', 'agent-tester');
@@ -1052,7 +1053,7 @@ describe('Orquestrator', () => {
         retryDecision('Tente de novo com deep', 'deep', 'high'),
       ]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Retry me', 'agent-tester');
 
@@ -1077,7 +1078,7 @@ describe('Orquestrator', () => {
       // We test the mechanism by manually exhausting retries.
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Max retries', 'agent-tester');
       // Set retryCount to max and simulate a retry decision
@@ -1112,7 +1113,7 @@ describe('Orquestrator', () => {
       };
       const client = createPiClientWithRunner(runner);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Repair schema', 'agent-tester');
 
@@ -1133,7 +1134,7 @@ describe('Orquestrator', () => {
       const runner = throwingRunner(new Error('Connection refused'));
       const client = createPiClientWithRunner(runner);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Technical retry', 'agent-tester');
 
@@ -1150,7 +1151,7 @@ describe('Orquestrator', () => {
     it('returns first root task', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Root', 'agent-tester');
       expect(orc.getRootTask()?.taskId).toBe(task.taskId);
@@ -1159,7 +1160,7 @@ describe('Orquestrator', () => {
     it('returns undefined when no tasks', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(orc.getRootTask()).toBeUndefined();
     });
@@ -1172,18 +1173,17 @@ describe('Orquestrator', () => {
     it('returns task directory path', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Task', 'agent-tester');
       const taskDir = orc.getTaskDir(task.taskId);
-      expect(taskDir).toContain('.swarm');
-      expect(taskDir).toContain(task.taskId);
+      expect(taskDir).toBe(join(dir, '.swarm-runtime', deps.database.installationId, 'tasks', task.taskId));
     });
 
     it('throws for invalid task ID', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(() => orc.getTaskDir('../../../etc')).toThrow();
     });
@@ -1191,20 +1191,17 @@ describe('Orquestrator', () => {
     it('returns task workspace path', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Task', 'agent-tester');
-      deps.taskFileStore.ensureTaskDir(task.taskId);
       const workspaceDir = orc.getTaskWorkspaceDir(task.taskId);
-      expect(workspaceDir).toContain('.swarm');
-      expect(workspaceDir).toContain(task.taskId);
-      expect(basename(workspaceDir)).toBe('workspace');
+      expect(workspaceDir).toBe(join(dir, '.swarm-runtime', deps.database.installationId, 'tasks', task.taskId, 'workspace'));
     });
 
     it('throws workspace path for invalid task ID', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(() => orc.getTaskWorkspaceDir('../../../etc')).toThrow();
     });
@@ -1217,7 +1214,7 @@ describe('Orquestrator', () => {
     it('merges agent config with task config', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Config test', 'agent-tester', { effort: 'high' });
       const resolved = orc.resolveRuntimeConfig(task, testAgent);
@@ -1229,7 +1226,7 @@ describe('Orquestrator', () => {
     it('uses defaults when no config provided', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('No config', 'agent-tester');
       const resolved = orc.resolveRuntimeConfig(task);
@@ -1245,7 +1242,7 @@ describe('Orquestrator', () => {
     it('wraps metadata in XML tags', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Block', 'agent-tester');
       const block = orc.buildTaskMetadataBlock(task);
@@ -1258,7 +1255,7 @@ describe('Orquestrator', () => {
     it('accepts optional metadata param', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const task = orc.createRootTask('Custom', 'agent-tester');
       const customMeta: TaskMetadata = {
@@ -1277,7 +1274,7 @@ describe('Orquestrator', () => {
     it('returns markdown table with tasks', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       orc.createRootTask('T1', 'agent-tester');
       const table = orc.formatSummaryTable();
@@ -1291,7 +1288,7 @@ describe('Orquestrator', () => {
     it('returns graph string with task info', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       orc.createRootTask('Graph task', 'agent-tester');
       const graph = orc.formatExecutionGraph();
@@ -1301,7 +1298,7 @@ describe('Orquestrator', () => {
     it('returns "(sem tasks)" when empty', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       expect(orc.formatExecutionGraph()).toBe('(sem tasks)');
     });
@@ -1339,7 +1336,7 @@ describe('Orquestrator', () => {
 
       const client = createPiClientWithRunner(runner);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const parent = orc.createRootTask('Parent', 'agent-tester');
       orc.spawnSubtask(parent, 'agent-tester', 'Sub A', 'Work');
@@ -1370,7 +1367,7 @@ describe('Orquestrator', () => {
     it('spawnSubtask creates valid subtask relationship', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const parent = orc.createRootTask('Parent OD', 'agent-tester');
       const sub = orc.spawnSubtask(parent, 'agent-tester', 'Sub OD', 'Work');
@@ -1388,7 +1385,7 @@ describe('Orquestrator', () => {
     it('resolves when root task completes', async () => {
       const client = createPiClient([completedDecision('Done!')]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const root = orc.createRootTask('Root', 'agent-tester');
       await orc.waitUntilSettled(root);
@@ -1399,7 +1396,7 @@ describe('Orquestrator', () => {
     it('resolves quickly for already-completed task', async () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps);
+      const orc = createTestOrquestrator(deps);
 
       const root = orc.createRootTask('Already', 'agent-tester');
       root.status = TASK_STATUS.COMPLETED;
@@ -1416,7 +1413,7 @@ describe('Orquestrator', () => {
     it('does not schedule ready tasks when resetState=true', () => {
       const client = createPiClient([]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps, { resetState: true });
+      const orc = createTestOrquestrator(deps, { resetState: true });
 
       const task = orc.createRootTask('Reset state', 'agent-tester');
       // The task is added but constructor with resetState shouldn't auto-schedule
@@ -1436,7 +1433,7 @@ describe('Orquestrator', () => {
         ]),
       ]);
       const deps = createDeps(dir, client);
-      const orc = new Orquestrator(deps, { stopWhenWaiting: true });
+      const orc = createTestOrquestrator(deps, { stopWhenWaiting: true });
 
       const root = orc.createRootTask('Root SW', 'agent-tester');
 
@@ -1490,11 +1487,11 @@ describe('Orquestrator user lifecycle', () => {
     dir = mkdtempSync(join(tmpdir(), 'orc-life-'));
   });
   afterEach(() => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    removeTestInstallation(dir);
   });
 
   it('Manager root goes to REVIEW (not COMPLETED) on completion', async () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([completedDecision()])));
+    const orc = createTestOrquestrator(managerDeps(createPiClient([completedDecision()])));
     const task = orc.createRootTask('Root', 'Manager');
     await settle(task);
     expect(task.status).toBe(TASK_STATUS.REVIEW);
@@ -1504,9 +1501,9 @@ describe('Orquestrator user lifecycle', () => {
 
   it('keeps Manager root out of REVIEW when scope verification evidence is missing', async () => {
     const deps = managerDeps(createPiClient([completedDecision()]));
-    const orc = new Orquestrator(deps);
+    const orc = createTestOrquestrator(deps);
     const task = orc.createRootTask('Root', 'Manager');
-    deps.taskFileStore.saveScopeSpec(task.taskId, [
+    deps.taskStore.saveScopeSpec(task.taskId, [
       { id: 'api', description: 'API pronta', verification: 'npm test api', satisfied: true },
       {
         id: 'ui',
@@ -1530,9 +1527,9 @@ describe('Orquestrator user lifecycle', () => {
 
   it('allows Manager root into REVIEW when scope verification evidence exists', async () => {
     const deps = managerDeps(createPiClient([completedDecision()]));
-    const orc = new Orquestrator(deps);
+    const orc = createTestOrquestrator(deps);
     const task = orc.createRootTask('Root', 'Manager');
-    deps.taskFileStore.saveScopeSpec(task.taskId, [
+    deps.taskStore.saveScopeSpec(task.taskId, [
       {
         id: 'api',
         description: 'API pronta',
@@ -1554,7 +1551,7 @@ describe('Orquestrator user lifecycle', () => {
   });
 
   it('completeTaskByUser turns REVIEW into COMPLETED', async () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([completedDecision()])));
+    const orc = createTestOrquestrator(managerDeps(createPiClient([completedDecision()])));
     const task = orc.createRootTask('Root', 'Manager');
     await settle(task);
     orc.completeTaskByUser(task.taskId);
@@ -1563,7 +1560,7 @@ describe('Orquestrator user lifecycle', () => {
   });
 
   it('appendUserMessage reopens a REVIEW task back to execution', async () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([completedDecision(), completedDecision()])));
+    const orc = createTestOrquestrator(managerDeps(createPiClient([completedDecision(), completedDecision()])));
     const task = orc.createRootTask('Root', 'Manager');
     await settle(task);
     expect(task.status).toBe(TASK_STATUS.REVIEW);
@@ -1574,7 +1571,7 @@ describe('Orquestrator user lifecycle', () => {
   });
 
   it('cancelTask marks CANCELLED and emits TASK_CANCELLED', () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([])), { resetState: true, stopWhenWaiting: true });
+    const orc = createTestOrquestrator(managerDeps(createPiClient([])), { resetState: true, stopWhenWaiting: true });
     const task = orc.createRootTask('Root', 'Manager');
     orc.cancelTask(task.taskId);
     expect(task.status).toBe(TASK_STATUS.CANCELLED);
@@ -1582,7 +1579,7 @@ describe('Orquestrator user lifecycle', () => {
   });
 
   it('cancelTask changes a FAILED task to CANCELLED and persists it', () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([])), { resetState: true, stopWhenWaiting: true });
+    const orc = createTestOrquestrator(managerDeps(createPiClient([])), { resetState: true, stopWhenWaiting: true });
     const task = orc.addTask({ message: 'Root', title: 'Root' });
     task.setStatus(TASK_STATUS.FAILED, { force: true, failureReason: 'attempts' });
 
@@ -1592,12 +1589,12 @@ describe('Orquestrator user lifecycle', () => {
     expect(findEvent(getEvents(orc), SWARM_EVENT_TYPE.TASK_CANCELLED, task.taskId)).toBeDefined();
 
     orc.shutdown();
-    const reloaded = new Orquestrator(managerDeps(createPiClient([])), { stopWhenWaiting: true });
+    const reloaded = createTestOrquestrator(managerDeps(createPiClient([])), { stopWhenWaiting: true });
     expect(reloaded.tasks.get(task.taskId)?.status).toBe(TASK_STATUS.CANCELLED);
   });
 
   it('archiveByStatus removes tasks from state and emits TASK_ARCHIVED', async () => {
-    const orc = new Orquestrator(managerDeps(createPiClient([completedDecision()])));
+    const orc = createTestOrquestrator(managerDeps(createPiClient([completedDecision()])));
     const task = orc.createRootTask('Root', 'Manager');
     await settle(task);
     orc.completeTaskByUser(task.taskId);
@@ -1610,7 +1607,7 @@ describe('Orquestrator user lifecycle', () => {
 
   it('fails a Manager root after exactly 3 delegation-guard re-prompts when it never delegates', async () => {
     // Runner sempre responde completed sem criar subtasks → dispara o guard toda vez.
-    const orc = new Orquestrator(managerDeps(createPiClientWithRunner(makeRunner([]))));
+    const orc = createTestOrquestrator(managerDeps(createPiClientWithRunner(makeRunner([]))));
     // Mensagem longa (>=60 chars) → nao e "simple task", o guard nao e isento.
     const longMsg = 'Implemente um sistema completo de autenticacao de usuarios com testes e documentacao.';
     const task = orc.createRootTask('Auth', 'Manager', undefined, [], longMsg);

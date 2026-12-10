@@ -1,14 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { Orquestrator } from '../../application/orquestrator.js';
 import { TASK_STATUS, SWARM_EVENT_TYPE, WAIT_GROUP_MODE } from '../../domain/types.js';
 import type { Agent } from '../../domain/agent.js';
 import type { AgentRunner } from '../../application/pi-client.js';
 import { completedDecision, waitingDecision, makeRoutedRunner } from '../_helpers/mock-agent.js';
-import { createDeps, createPiClient, createPiClientWithRunner, waitForStatus, getEvents } from '../_helpers/orquestrator-fixture.js';
+import { createDeps, createPiClient, createPiClientWithRunner, waitForStatus, getEvents, createTestOrquestrator, removeTestInstallation } from '../_helpers/orquestrator-fixture.js';
 
 const agent = (name: string): Agent => ({ name, role: `Voce e ${name}.`, runtimeConfig: { model: 'fast', effort: 'off' }, tools: ['read'] });
 
@@ -18,15 +17,13 @@ function verdictDecision(verdict: 'approved' | 'rejected', text = 'review'): str
 
 describe('Governance / HITL / Evaluation', () => {
   let dir: string;
-  let cleanup: () => void;
   const savedEnv = { ...process.env };
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'gov-'));
-    cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ } };
   });
   afterEach(() => {
-    cleanup();
+    removeTestInstallation(dir);
     process.env = { ...savedEnv };
   });
 
@@ -34,7 +31,7 @@ describe('Governance / HITL / Evaluation', () => {
   // F1.T3 — cascade cancel
   // -------------------------------------------------------------------
   it('cancelling a parent cascades to its open subtasks', () => {
-    const orc = new Orquestrator(createDeps(dir, createPiClient([]), [agent('agent-tester')]), { stopWhenWaiting: true });
+    const orc = createTestOrquestrator(createDeps(dir, createPiClient([]), [agent('agent-tester')]), { stopWhenWaiting: true });
     const parent = orc.createRootTask('Parent', 'agent-tester');
     const child = orc.spawnSubtask(parent, 'agent-tester', 'Child', 'do it');
     orc.cancelTask(parent.taskId);
@@ -55,7 +52,7 @@ describe('Governance / HITL / Evaluation', () => {
         return { output: completedDecision('feito'), stats: { tokens: { input: 1, output: 1, total: 2 }, cost: 0 } };
       },
     };
-    const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(askRunner), [agent('agent-tester')]));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(askRunner), [agent('agent-tester')]));
     const task = orc.createRootTask('Pergunta', 'agent-tester');
     await waitForStatus(orc, task, TASK_STATUS.WAITING);
     expect(task.waitingReason).toBe('human');
@@ -80,7 +77,7 @@ describe('Governance / HITL / Evaluation', () => {
     const runner: AgentRunner = {
       async run() { return { output: completedDecision('done'), stats: { tokens: { input: 10, output: 5, total: 15 }, cost: 0.01 } }; },
     };
-    const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner), [agent('agent-tester')]));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner), [agent('agent-tester')]));
     const task = orc.createRootTask('Cara', 'agent-tester');
     await orc.waitUntilSettled(task);
     expect(task.status).toBe(TASK_STATUS.FAILED);
@@ -94,7 +91,7 @@ describe('Governance / HITL / Evaluation', () => {
     const runner: AgentRunner = {
       async run() { return { output: completedDecision('ok'), stats: { tokens: { input: 100, output: 50, cache: 0, total: 150 }, cost: 0.002 } }; },
     };
-    const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner), [agent('agent-tester')]));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner), [agent('agent-tester')]));
     const task = orc.createRootTask('HB', 'agent-tester');
     await orc.waitUntilSettled(task);
     const hb = getEvents(orc).find((e) => e.type === SWARM_EVENT_TYPE.HEARTBEAT && e.taskId === task.taskId);
@@ -107,7 +104,7 @@ describe('Governance / HITL / Evaluation', () => {
   // F3.T2 — convergence monitor: stagnation vs productive vs max_epochs
   // -------------------------------------------------------------------
   it('detects stagnation (similar outputs) but not productive iteration', () => {
-    const orc = new Orquestrator(createDeps(dir, createPiClient([]), [agent('agent-tester')]), { stopWhenWaiting: true });
+    const orc = createTestOrquestrator(createDeps(dir, createPiClient([]), [agent('agent-tester')]), { stopWhenWaiting: true });
     const task = orc.createRootTask('Conv', 'agent-tester');
     const mkRun = (text: string, epoch: number) => ({ runId: `run_${epoch}`, status: 'COMPLETED' as const, epoch, waitGroups: [], resultMessages: [{ ts: '', role: 'assistant' as const, type: 'text' as const, text }], createdAt: '' });
     task.runs = [mkRun('mesma abordagem repetida sem mudar nada aqui', 1), mkRun('mesma abordagem repetida sem mudar nada aqui', 2), mkRun('mesma abordagem repetida sem mudar nada aqui', 3)];
@@ -136,7 +133,7 @@ describe('Governance / HITL / Evaluation', () => {
       task_3: [verdictDecision('approved', 'codigo ok')],
       task_4: [verdictDecision('approved', 'comportamento ok')],
     });
-    const orc = new Orquestrator(createDeps(dir, createPiClientWithRunner(runner), agents));
+    const orc = createTestOrquestrator(createDeps(dir, createPiClientWithRunner(runner), agents));
     const root = orc.createRootTask('Feature complexa', 'Manager');
     orc.spawnSubtask(root, 'Engineer', 'Impl', 'implementar');
 
