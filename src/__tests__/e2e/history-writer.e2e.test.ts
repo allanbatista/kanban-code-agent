@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SwarmEvent } from '../../domain/events.js';
+import { createTestDatabaseUrl, dropTestDatabase, queryTestDatabase } from '../_helpers/postgres.js';
 
 const source = fileURLToPath(new URL('../../../', import.meta.url));
 const preload = fileURLToPath(new URL('./fixtures/history-preload.mjs', import.meta.url));
@@ -24,16 +25,21 @@ interface Session {
 describe('Histórico da CLI e exclusão entre escritores', () => {
   let scratch: string;
   let sessions: Session[];
+  let databaseUrl: string;
+  let databases: string[];
   beforeEach(() => {
     scratch = mkdtempSync(join(tmpdir(), 'kca-history-'));
     sessions = [];
+    databaseUrl = createTestDatabaseUrl(scratch);
+    databases = [databaseUrl];
   });
   afterEach(async () => {
     for (const session of sessions) await stop(session, 'SIGKILL');
+    for (const url of databases) dropTestDatabase(url);
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function start(dir: string, command: 'server' | 'run' = 'server', stopAfter?: string): Promise<Session> {
+  async function start(dir: string, command: 'server' | 'run' = 'server', stopAfter?: string, url = databaseUrl): Promise<Session> {
     mkdirSync(dir, { recursive: true });
     const cwd = mkdtempSync(join(scratch, 'cli-'));
     // Isola também o diretório padrão caso a CLI ignore --config.
@@ -44,7 +50,7 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     if (!address || typeof address === 'string') throw new Error('Porta de teste indisponível');
     await new Promise<void>((resolve) => socket.close(() => resolve()));
     const config = join(cwd, 'target.json');
-    writeFileSync(config, JSON.stringify({ dataDir: dir, port: address.port }));
+    writeFileSync(config, JSON.stringify({ dataDir: dir, port: address.port, databaseUrl: url }));
     const args = command === 'server' ? ['server'] : ['run', 'Teste de concorrência'];
     const child = spawn(process.execPath, ['--import', loader, '--import', preload, join(source, 'src/cli/index.ts'), ...args, '--config', config], {
       cwd,
@@ -82,53 +88,76 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     return response.json();
   }
 
-  function logPath(dir: string) { return join(dir, '.swarm', 'events', 'current.jsonl'); }
-  function log(dir: string): SwarmEvent[] {
-    return readFileSync(logPath(dir), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  function history(): SwarmEvent[] {
+    return queryTestDatabase<{ record: SwarmEvent }>(databaseUrl, 'SELECT record FROM swarm_events ORDER BY seq')
+      .map(({ record }) => record);
   }
 
-  it('recupera a cauda durável do snapshot após SIGKILL e anexa depois de uma linha truncada', async () => {
-    const dir = join(scratch, 'state');
-    const first = await start(dir, 'server', 'TASK_CANCELLED');
+  function snapshot() {
+    return queryTestDatabase(databaseUrl, 'SELECT last_seq, state FROM swarm_snapshot');
+  }
+
+  it.each(['atrasado', 'ausente', 'adiantado'])('recupera o cancelamento confirmado após SIGKILL com checkpoint %s', async (checkpoint) => {
+    const first = await start(join(scratch, 'antes'), 'server', 'TASK_CANCELLED');
     expect(first.ready, first.output).toBe(true);
     const original = await http(first, '/api/tasks', 'POST', { message: 'Primeiro pedido' });
     const path = '/api/tasks/' + original.taskId;
     await expect(http(first, path, 'DELETE')).rejects.toThrow();
     expect((await first.exit).signal).toBe('SIGKILL');
-    expect(log(dir).at(-1)?.type).toBe('TASK_CANCELLED');
-    appendFileSync(logPath(dir), '{"seq":99999,"type":"parcial');
-
-    const second = await start(dir);
+    expect(history().at(-1)?.type).toBe('TASK_CANCELLED');
+    expect(snapshot()).toMatchObject([{ last_seq: '1' }]);
+    if (checkpoint === 'ausente') queryTestDatabase(databaseUrl, 'DELETE FROM swarm_snapshot');
+    if (checkpoint === 'adiantado') {
+      queryTestDatabase(databaseUrl, "UPDATE swarm_snapshot SET last_seq=20, state=jsonb_set(state,'{nextSeq}','21')");
+    }
+    const second = await start(join(scratch, 'depois'));
     expect(second.ready, second.output).toBe(true);
     expect((await http(second, path)).status).toBe('CANCELLED');
+    expect((await http(second, path + '/chat')).chat).toEqual([expect.objectContaining({ text: 'Primeiro pedido' })]);
     const next = await http(second, '/api/tasks', 'POST', { message: 'Segundo pedido' });
     expect(next.taskId).not.toBe(original.taskId);
-    expect(log(dir).map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(history().map((event) => [event.seq, event.eventId])).toEqual([[1, 'evt_1'], [2, 'evt_2'], [3, 'evt_3']]);
     await stop(second);
-    const third = await start(dir);
+    const third = await start(join(scratch, 'novo-checkpoint'));
     expect(third.ready, third.output).toBe(true);
     expect((await http(third, path)).status).toBe('CANCELLED');
-    expect((await http(third, path + '/chat')).chat).toEqual([expect.objectContaining({ text: 'Primeiro pedido' })]);
   }, 30_000);
 
-  it('interrompe o escritor após falha parcial de append sem projetar a mutação rejeitada', async () => {
-    const dir = join(scratch, 'partial-write');
-    const failed = await start(dir, 'server', 'partial-write');
-    expect(failed.ready, failed.output).toBe(true);
-    const task = await http(failed, '/api/tasks', 'POST', { message: 'Manter pedido pendente' });
+  it('recusa o cancelamento no PostgreSQL, comunica a causa e preserva a projeção confirmada', async () => {
+    const first = await start(join(scratch, 'antes'));
+    expect(first.ready, first.output).toBe(true);
+    const task = await http(first, '/api/tasks', 'POST', { message: 'Manter pedido pendente' });
     const path = '/api/tasks/' + task.taskId;
-    const snapshot = join(dir, '.swarm', 'state.snapshot.json');
-    const before = readFileSync(snapshot);
-    const cancelled = await fetch(failed.url + path, { method: 'DELETE' });
+    const before = snapshot();
+    queryTestDatabase(databaseUrl, "ALTER TABLE swarm_events ADD CONSTRAINT test_recusa CHECK (record->>'type' <> 'TASK_CANCELLED')");
+    const cancelled = await fetch(first.url + path, { method: 'DELETE' });
     expect(cancelled.status).toBe(500);
-    const exit = await Promise.race([failed.exit, delay(2000).then(() => null)]);
-    expect(exit, 'O processo continuou servindo o diretório depois de uma escrita parcial').toEqual({ code: 1, signal: null });
-    expect(readFileSync(snapshot)).toEqual(before);
-    const recovered = await start(dir);
+    expect(await cancelled.text()).toContain('23514');
+    await expect(first.exit).resolves.toEqual({ code: 1, signal: null });
+    expect(snapshot()).toEqual(before);
+    expect(history().map((event) => event.type)).toEqual(['TASK_CREATED']);
+    queryTestDatabase(databaseUrl, 'ALTER TABLE swarm_events DROP CONSTRAINT test_recusa');
+    const recovered = await start(join(scratch, 'sucessor'));
     expect(recovered.ready, recovered.output).toBe(true);
     expect((await http(recovered, path)).status).toBe('PENDING');
     await http(recovered, '/api/tasks', 'POST', { message: 'Sucessor' });
-    expect(log(dir).map((event) => event.seq)).toEqual([1, 2]);
+    expect(history().map((event) => event.seq)).toEqual([1, 2]);
+  }, 30_000);
+
+  it('fecha a porta quando a sessão PostgreSQL do escritor ocioso termina', async () => {
+    const writer = await start(join(scratch, 'ocioso'));
+    expect(writer.ready, writer.output).toBe(true);
+    const [owner] = queryTestDatabase<{ pid: number }>(databaseUrl, `
+      SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted
+        AND classid=1262698839 AND objid=current_schema()::regnamespace::oid
+        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`);
+    expect(owner).toBeDefined();
+    queryTestDatabase(databaseUrl, 'SELECT pg_terminate_backend($1)', [owner.pid]);
+    await expect(writer.exit).resolves.toEqual({ code: 1, signal: null });
+    await expect(fetch(writer.url + '/health')).rejects.toThrow();
+    const successor = await start(join(scratch, 'substituto'));
+    expect(successor.ready, successor.output).toBe(true);
+    expect((await http(successor, '/api/tasks', 'POST', { message: 'Primeira tarefa' })).taskId).toBe('task_1');
   }, 30_000);
 
   it('encerra o servidor e transfere o escritor mesmo com clientes SSE conectados', async () => {
@@ -154,59 +183,63 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
     }
   }, 30_000);
 
-  async function legacyRoot(dir: string) {
-    const server = await start(dir);
-    expect(server.ready, server.output).toBe(true);
-    const task = await http(server, '/api/tasks', 'POST', { message: 'Pedido antigo' });
-    await stop(server);
-    const snapshotPath = join(dir, '.swarm', 'state.snapshot.json');
-    const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'));
-    delete snapshot.eventCount;
-    const { taskChange: _projection, ...created } = JSON.parse(readFileSync(logPath(dir), 'utf8').trim());
-    writeFileSync(logPath(dir), JSON.stringify(created) + '\n');
-    writeFileSync(snapshotPath, JSON.stringify(snapshot));
-    return { task, created, snapshot, snapshotPath };
-  }
-
-  it('reconcilia o snapshot antigo já avançado sobre sequências repetidas com identidades distintas', async () => {
-    const dir = join(scratch, 'reused');
-    const { task, created, snapshot, snapshotPath } = await legacyRoot(dir);
+  it('preserva o evento original diante de retransmissões e colisões de identidade', async () => {
+    const first = await start(join(scratch, 'escritor'));
+    expect(first.ready, first.output).toBe(true);
+    const task = await http(first, '/api/tasks', 'POST', { message: 'Pedido inicial' });
     const path = '/api/tasks/' + task.taskId;
-    const common = { seq: 2, ts: created.ts, taskId: task.taskId, processedByTaskIds: [] };
-    const cancel = { ...common, eventId: 'evt_2', type: 'TASK_CANCELLED' };
-    const message = { ...common, eventId: 'evt_3', type: 'MESSAGE_APPENDED', messages: [
-      { role: 'user', type: 'text', text: 'Mensagem posterior', ts: created.ts },
-    ] };
-    appendFileSync(logPath(dir), [cancel, message].map((event) => JSON.stringify(event) + '\n').join(''));
-    snapshot.nextSeq = 3;
-    writeFileSync(snapshotPath, JSON.stringify(snapshot));
-    const originalLog = readFileSync(logPath(dir), 'utf8');
-
-    for (let i = 0; i < 2; i++) {
-      const recovered = await start(dir);
-      expect(recovered.ready, recovered.output).toBe(true);
-      expect((await http(recovered, path)).status).toBe('CANCELLED');
-      expect((await http(recovered, path + '/chat')).chat.map((m: { text: string }) => m.text))
-        .toEqual(['Pedido antigo', 'Mensagem posterior']);
-      if (i === 0) await http(recovered, '/api/tasks', 'POST', { message: 'Nova tarefa' });
-      await stop(recovered);
+    await http(first, path + '/messages', 'POST', { message: 'Mensagem posterior' });
+    await stop(first);
+    const events = history();
+    const original = events.find((event) => event.type === 'MESSAGE_APPENDED')!;
+    expect(original).toBeDefined();
+    const alternate = { ...original, messages: [{ text: 'Conteúdo divergente' }] };
+    const insert = 'INSERT INTO swarm_events(seq,event_id,record) VALUES ($1,$2,$3)';
+    const attempts = [original, original, alternate, { ...alternate, seq: original.seq + 20 }];
+    for (const event of attempts) {
+      expect(() => queryTestDatabase(databaseUrl, insert, [event.seq, event.eventId, event]))
+        .toThrow(expect.objectContaining({ code: '23505' }));
     }
-    expect(readFileSync(logPath(dir), 'utf8').startsWith(originalLog)).toBe(true);
-    expect(log(dir).map(({ seq, eventId }) => [seq, eventId])).toEqual([[1, 'evt_1'], [2, 'evt_2'], [2, 'evt_3'], [3, 'evt_4']]);
+    expect(history()).toEqual(events);
+    queryTestDatabase(databaseUrl, 'DELETE FROM swarm_snapshot');
+    const recovered = await start(join(scratch, 'novo'));
+    expect(recovered.ready, recovered.output).toBe(true);
+    expect((await http(recovered, path + '/chat')).chat.map((message: { text: string }) => message.text))
+      .toEqual(['Pedido inicial', 'Mensagem posterior']);
   }, 30_000);
 
-  it('recusa identidades incompatíveis antes de tocar nos dados ou reparar a linha parcial', async () => {
-    const dir = join(scratch, 'conflict');
-    const { created, snapshotPath } = await legacyRoot(dir);
-    created.payload.task.options.title = 'Trabalho de outro escritor';
-    appendFileSync(logPath(dir), JSON.stringify(created) + '\n' + '{"seq":');
-    const files = [logPath(dir), snapshotPath];
-    const before = files.map((file) => readFileSync(file));
-    const blocked = await start(dir);
-    expect(blocked.ready, 'O escritor aceitou duas criações incompatíveis com a mesma identidade').toBe(false);
-    expect((await blocked.exit).code).toBe(1);
-    expect(blocked.output).toMatch(/Histórico ambíguo.*evt_1.*1 e 2/);
-    expect(files.map((file) => readFileSync(file))).toEqual(before);
+  it('começa vazio e preserva os arquivos legados mesmo com task e slug reutilizados', async () => {
+    const dir = join(scratch, 'legado');
+    const oldWorkspace = join(dir, '.swarm/tasks/task_1/workspace');
+    const oldMirror = join(dir, '.swarm/projects/oficina/repo.git');
+    const oldEvents = join(dir, '.swarm/events');
+    for (const folder of [oldWorkspace, oldMirror, oldEvents]) mkdirSync(folder, { recursive: true });
+    const files = [
+      [join(oldWorkspace, 'anterior.txt'), 'insumo legado'],
+      [join(oldMirror, 'anterior.txt'), 'mirror legado'],
+      [join(oldEvents, 'current.jsonl'), '{"seq":1,"eventId":"evt_1"}\n{"seq":'],
+      [join(dir, '.swarm/settings.json'), '{"appearance":{"theme":"dark"}}'],
+      [join(dir, '.swarm/state.snapshot.json'), '{"nextSeq":2,"tasks":[]}'],
+    ];
+    for (const [file, contents] of files) writeFileSync(file, contents);
+    const writer = await start(dir);
+    expect(writer.ready, writer.output).toBe(true);
+    expect((await http(writer, '/api/tasks')).total).toBe(0);
+    expect((await http(writer, '/api/settings')).appearance.theme).toBe('system');
+    expect(history()).toEqual([]);
+    expect((await http(writer, '/api/projects', 'POST', { name: 'Oficina', slug: 'oficina' })).slug).toBe('oficina');
+    const task = await http(writer, '/api/tasks', 'POST', { message: 'Trabalho novo', execute: true, projectIds: ['oficina'] });
+    expect(task.taskId).toBe('task_1');
+    const path = '/api/tasks/' + task.taskId;
+    await expect.poll(async () => (await http(writer, path)).status, { timeout: 5000 }).toBe('REVIEW');
+    await http(writer, path + '/approve', 'POST');
+    await http(writer, '/api/tasks/archive', 'POST', { status: 'COMPLETED' });
+    await stop(writer);
+    const successor = await start(dir);
+    expect(successor.ready, successor.output).toBe(true);
+    expect((await http(successor, '/api/tasks')).total).toBe(0);
+    expect(history().at(-1)?.type).toBe('TASK_ARCHIVED');
+    for (const [file, expected] of files) expect(readFileSync(file, 'utf8')).toBe(expected);
   }, 30_000);
 
   it('registra cada cancelamento e aprovação após reabrir, uma vez por transição', async () => {
@@ -229,32 +262,35 @@ describe('Histórico da CLI e exclusão entre escritores', () => {
       expect((await http(server, reviewPath + '/approve', 'POST')).status).toBe('COMPLETED');
       expect((await fetch(server.url + reviewPath + '/approve', { method: 'POST' })).status).toBe(409);
     }
-    const events = log(dir);
+    const events = history();
     const count = (taskId: string, type: string) => events.filter((event) => event.taskId === taskId && event.type === type).length;
     expect({ cancelled: count(root.taskId, 'TASK_CANCELLED'), completed: count(review.taskId, 'TASK_COMPLETED') })
       .toEqual({ cancelled: 2, completed: 2 });
   }, 30_000);
 
-  it('recusa o segundo servidor e run, permite diretórios independentes e libera o escritor após SIGKILL', async () => {
+  it('recusa o segundo servidor e run em diretórios distintos no mesmo PostgreSQL e transfere o escritor após SIGKILL', async () => {
     const dir = join(scratch, 'shared');
     const first = await start(dir);
     expect(first.ready, first.output).toBe(true);
     const original = await http(first, '/api/tasks', 'POST', { message: 'Escritor inicial' });
     for (const command of ['server', 'run'] as const) {
-      const duplicate = await start(dir, command);
-      expect(duplicate.ready, 'Um segundo escritor aceitou o diretório em uso').toBe(false);
+      const duplicate = await start(join(scratch, `concorrente-${command}`), command);
+      expect(duplicate.ready, 'Um segundo escritor aceitou o mesmo PostgreSQL a partir de outro diretório').toBe(false);
       expect((await duplicate.exit).code).toBe(1);
       expect(duplicate.output).toContain('escritor ativo');
     }
-    const independent = await start(join(scratch, 'independent'));
+    expect(history().map((event) => event.seq)).toEqual([1]);
+    const independentUrl = createTestDatabaseUrl();
+    databases.push(independentUrl);
+    const independent = await start(dir, 'server', undefined, independentUrl);
     expect(independent.ready, independent.output).toBe(true);
     expect((await http(independent, '/api/tasks')).total).toBe(0);
     expect((await http(first, '/api/tasks')).total).toBe(1);
     await stop(first, 'SIGKILL');
-    const successor = await start(dir);
+    const successor = await start(join(scratch, 'retomada'));
     expect(successor.ready, successor.output).toBe(true);
     const next = await http(successor, '/api/tasks', 'POST', { message: 'Novo escritor' });
     expect(next.taskId).not.toBe(original.taskId);
-    expect(log(dir).map((e) => e.seq)).toEqual([1, 2]);
+    expect(history().map((e) => e.seq)).toEqual([1, 2]);
   }, 30_000);
 });

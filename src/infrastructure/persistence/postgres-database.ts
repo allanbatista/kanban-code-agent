@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { BroadcastChannel } from 'node:worker_threads';
-import { createSyncFn } from 'synckit';
+import { createSyncFn, IMPORT_FLAG_SUPPORTED } from 'synckit';
 import type { DatabaseRequest, execute, SqlStatement } from './postgres-session.js';
 
 export type { SqlStatement } from './postgres-session.js';
@@ -10,7 +12,10 @@ export class PostgresDatabase {
   readonly installationId: string;
   private readonly call = createSyncFn<typeof execute>(new URL('./postgres-session.js', import.meta.url), {
     timeout: 30_000,
-    tsRunner: 'tsx',
+    ...(new URL(import.meta.url).pathname.endsWith('.ts') && {
+      tsRunner: 'tsx',
+      execArgv: [IMPORT_FLAG_SUPPORTED ? '--import' : '--loader', pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href],
+    }),
   });
   private readonly session = randomUUID();
   private readonly channel = new BroadcastChannel(this.session);

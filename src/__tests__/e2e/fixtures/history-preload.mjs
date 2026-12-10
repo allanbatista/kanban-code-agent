@@ -1,4 +1,3 @@
-import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 
@@ -12,12 +11,10 @@ RoutingAgentClient.prototype.run = async () => ({
 });
 if (process.env.KCA_TEST_STOP_EVENT) {
   const append = EventStore.prototype.append;
-  EventStore.prototype.append = function (event) {
-    if (process.env.KCA_TEST_STOP_EVENT === 'partial-write' && event.type === 'TASK_CANCELLED') {
-      appendFileSync(this.logPath, '{"seq":');
-      throw new Error('Falha de armazenamento injetada após escrita parcial');
-    }
-    append.call(this, event);
-    if (event.type === process.env.KCA_TEST_STOP_EVENT) process.kill(process.pid, 'SIGKILL');
+  EventStore.prototype.append = function (records, effects) {
+    const result = append.call(this, records, effects);
+    const batch = Array.isArray(records) ? records : [records];
+    if (batch.some((event) => event.type === process.env.KCA_TEST_STOP_EVENT)) process.kill(process.pid, 'SIGKILL');
+    return result;
   };
 }
