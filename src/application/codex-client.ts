@@ -61,6 +61,7 @@ export interface CodexClientOptions {
   codexHome: string;
   /** Usado para localizar/criar o CODEX_HOME compartilhado (<dataDir>/.swarm/auth/codex). */
   dataDir: string;
+  installationId?: string;
   /** Modelo unico; SWARM_CODEX_MODEL vence, senao DEFAULT_CODEX_MODEL. */
   model?: string;
   /** workspaceWrite (inproc) | externalSandbox (Docker/F2 — o container e o sandbox). */
@@ -190,9 +191,9 @@ export class CodexAgentClient implements AgentClient {
     // Reusa o mesmo tool-callback UDS do supervisor (POST /tool {name, params}).
     // Dir curto sob /tmp (0700), fora do dataDir, p/ o path caber no limite
     // sun_path (~108 chars no Linux) mesmo com dataDir longo.
-    const socketDir = runSocketDir(task.taskId, `${runId}-codex`);
+    const socketDir = runSocketDir(task.taskId, `${runId}-codex`, this.options.installationId);
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-    const socketPath = toolsSocketPath(task.taskId, `${runId}-codex`);
+    const socketPath = toolsSocketPath(task.taskId, `${runId}-codex`, this.options.installationId);
     const toolServer = await listenToolServer(socketPath, config.customTools ?? []);
     try {
       // O socket deste run entra no config.toml ([mcp_servers.kca_tools.env]) e no

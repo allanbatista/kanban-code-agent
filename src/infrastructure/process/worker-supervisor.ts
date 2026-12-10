@@ -15,13 +15,11 @@ import type {
   ScopeSpecItem,
   ProgressLogEntry,
   EnvResume,
-} from '../persistence/task-file-store.js';
+} from '../persistence/task-store.js';
 
 export type IsolationMode = 'inproc' | 'docker';
 
-// Container-side layout: o host dataDir vira /kca/data (rw — cobre sockets UDS,
-// workspaces das tasks e o CODEX_HOME sob .swarm/auth) e o repo vira /kca/app
-// (ro — de onde o worker é executado). Só esses dois prefixos existem no payload.
+// A raiz de execução da instalação e o repositório têm montagens próprias.
 export const CONTAINER_DATA_DIR = '/kca/data';
 export const CONTAINER_APP_DIR = '/kca/app';
 // Dir dos sockets UDS do run (host /tmp/kca-<hash>) montado aqui. Separado do
@@ -43,6 +41,7 @@ export interface WorkerSupervisorOptions {
   runTimeoutMs: number;
   workerHoldMs?: number;
   dataDir?: string;
+  installationId?: string;
   dockerBin?: string;
   /** Repo montado ro em /kca/app; o worker roda daqui (default process.cwd()). */
   workingDirectory?: string;
@@ -59,7 +58,7 @@ export interface WorkerSupervisorOptions {
   memoryMax?: string;
   cpuQuota?: string;
   /** Env extra do worker (keys de provider resolvidas); vai via --env-file 0600. */
-  workerEnv?: Record<string, string>;
+  workerEnv?: Record<string, string> | (() => Record<string, string>);
   // ponytail: override do comando do worker; F2.3 troca o entry tsx pelo bundle
   // single-file. Recebe o prefixo do comando; `--socket <path>` é anexado.
   workerCmd?: string[];
@@ -81,7 +80,7 @@ export class WorkerSupervisor {
   private readonly codexHome?: string;
   private readonly codexBin?: string;
   private readonly workerBundleDir?: string;
-  private readonly workerEnv: Record<string, string>;
+  private readonly resolveEnv: () => Record<string, string>;
   private readonly workerCmdOverride?: string[];
   private readonly memoryMax?: string;
   private readonly cpuQuota?: string;
@@ -106,7 +105,8 @@ export class WorkerSupervisor {
     this.workerBundleDir = options.workerBundleDir ?? process.env.SWARM_WORKER_BUNDLE_DIR;
     // codexBin: opcao explicita vence; senao o codex do bundle quando montado.
     this.codexBin = options.codexBin ?? (this.workerBundleDir ? CONTAINER_BUNDLE_CODEX : undefined);
-    this.workerEnv = options.workerEnv ?? {};
+    const env = options.workerEnv;
+    this.resolveEnv = typeof env === 'function' ? env : () => env ?? {};
     this.workerCmdOverride = options.workerCmd;
     this.memoryMax = options.memoryMax ?? process.env.SWARM_WORKER_MEMORY_MAX;
     this.cpuQuota = options.cpuQuota ?? process.env.SWARM_WORKER_CPU_QUOTA;
@@ -187,6 +187,8 @@ export class WorkerSupervisor {
     if (user) args.push('-u', user);
 
     args.push('-v', `${this.dataDir}:${CONTAINER_DATA_DIR}`);
+    // O metadado nativo do git worktree aponta ao caminho absoluto do mirror.
+    if (this.dataDir !== CONTAINER_DATA_DIR) args.push('-v', `${this.dataDir}:${this.dataDir}`);
     args.push('-v', `${this.workingDirectory}:${CONTAINER_APP_DIR}:ro`);
     // Dir dos sockets UDS (worker + tool-callback) montado rw em /kca/sock.
     args.push('-v', `${socketDir}:${CONTAINER_SOCK_DIR}`);
@@ -201,7 +203,12 @@ export class WorkerSupervisor {
 
     // Env não-secreto (paths do socket/CODEX_HOME/codex bin) via -e; keys no env-file.
     args.push('-e', `SWARM_WORKER_SOCKET=${containerSocketPath}`);
-    if (this.codexHome) args.push('-e', `CODEX_HOME=${this.toContainer(this.codexHome)}`);
+    if (this.codexHome) {
+      const mountedWithRuntime = this.codexHome.startsWith(this.dataDir + '/');
+      const home = mountedWithRuntime ? this.toContainer(this.codexHome) : '/kca/codex-home';
+      if (!mountedWithRuntime) args.push('-v', `${this.codexHome}:${home}`);
+      args.push('-e', `CODEX_HOME=${home}`);
+    }
     // SWARM_CODEX_BIN: o codex é o do bundle montado (ou o path explícito); só o
     // path do container entra aqui — o binário chega pelo mount, não pelo argv.
     if (this.codexBin) args.push('-e', `SWARM_CODEX_BIN=${this.codexBin}`);
@@ -270,15 +277,17 @@ export class WorkerSupervisor {
     imageOverride?: string,
   ): Promise<AgentRunResult> {
     if (signal?.aborted) throw new RunCancelledError();
-    const containerName = dockerContainerName(taskId, runId);
+    if (agentName === 'codex' && this.codexHome) mkdirSync(this.codexHome, { recursive: true, mode: 0o700 });
+    const namespace = this.options.installationId;
+    const containerName = dockerContainerName(taskId, runId, namespace);
     // Sockets num dir curto sob /tmp (0700), fora do dataDir, p/ caber no limite
     // sun_path (~108 chars). Worker=w.sock, tool-callback=t.sock no mesmo dir.
-    const socketDir = runSocketDir(taskId, runId);
-    const socketPath = workerSocketPath(taskId, runId);
-    const callbackSocketPath = toolsSocketPath(taskId, runId);
+    const socketDir = runSocketDir(taskId, runId, namespace);
+    const socketPath = workerSocketPath(taskId, runId, namespace);
+    const callbackSocketPath = toolsSocketPath(taskId, runId, namespace);
     const envFilePath = envFileFor(socketPath);
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-    writeEnvFile(envFilePath, this.workerEnv);
+    writeEnvFile(envFilePath, this.resolveEnv());
 
     const toolServer = await listenToolServer(callbackSocketPath, config.customTools ?? []);
     // Só os paths DENTRO do payload precisam da visão do container: cwd (workspace
@@ -316,8 +325,8 @@ export class WorkerSupervisor {
 
 // Nome do container: kca-<taskId>-<runId>, sanitizado para os chars aceitos pelo
 // docker (--name) e limitado em tamanho.
-function dockerContainerName(taskId: string, runId: string): string {
-  return `kca-${taskId}-${runId}`.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 80);
+function dockerContainerName(taskId: string, runId: string, installationId?: string): string {
+  return ['kca', installationId, taskId, runId].filter(Boolean).join('-').replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 80);
 }
 
 // uid:gid do host (só em plataformas POSIX) para os arquivos criados no bind-mount.
@@ -378,19 +387,19 @@ function translateConfigPaths(
 // longo estourava esse limite (EINVAL). O nome deriva de um hash de taskId+runId
 // (curto e estavel dentro do run), fora do dataDir. Criado 0700 pelo caller,
 // removido no finally do run.
-export function runSocketDir(taskId: string, runId: string): string {
-  const hash = createHash('sha1').update(`${taskId} ${runId}`).digest('hex').slice(0, 12);
+export function runSocketDir(taskId: string, runId: string, installationId = ''): string {
+  const hash = createHash('sha256').update(JSON.stringify([installationId, taskId, runId])).digest('hex').slice(0, 20);
   return join(tmpdir(), `kca-${hash}`);
 }
 
 // Socket do worker (POST /run, /health) dentro do dir do run.
-export function workerSocketPath(taskId: string, runId: string): string {
-  return join(runSocketDir(taskId, runId), 'w.sock');
+export function workerSocketPath(taskId: string, runId: string, installationId?: string): string {
+  return join(runSocketDir(taskId, runId, installationId), 'w.sock');
 }
 
 // Socket do tool-callback (POST /tool, GET /tools) dentro do dir do run.
-export function toolsSocketPath(taskId: string, runId: string): string {
-  return join(runSocketDir(taskId, runId), 't.sock');
+export function toolsSocketPath(taskId: string, runId: string, installationId?: string): string {
+  return join(runSocketDir(taskId, runId, installationId), 't.sock');
 }
 
 function readPositiveInt(value: string | undefined): number {

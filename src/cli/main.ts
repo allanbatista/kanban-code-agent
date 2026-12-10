@@ -206,6 +206,9 @@ export async function main(args: string[]): Promise<void> {
   }
 
   const config = loadConfig(parsed.configPath);
+  // A sessão de banco pertence ao processo do serviço; agentes e ferramentas
+  // herdam o restante do ambiente durante o trabalho nativo.
+  delete process.env.SWARM_DATABASE_URL;
 
   if (parsed.port) {
     config.port = parsed.port;

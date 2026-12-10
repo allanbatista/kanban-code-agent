@@ -76,19 +76,21 @@ async function runRestartSimulation(
   // Fase 1: executa ate suspender e persiste estado
   console.log('[SIM] Fase 1: executando ate suspender e persistir estado.');
   const firstRun = await createOrquestrator(config, { resetState: true, stopWhenWaiting: true });
+  let taskId: string;
   try {
     const firstTask = firstRun.addTask({ message: title, title, execute: true, runtimeConfig, attachmentPaths });
+    taskId = firstTask.taskId;
     await firstRun.waitUntilSettled(firstTask);
   } finally {
     firstRun.shutdown();
   }
-  console.log('[SIM] Crash simulado. Estado persistido em .swarm/');
+  console.log('[SIM] Crash simulado. Estado persistido no PostgreSQL');
 
   // Fase 2: novo orquestrador carregando estado persistido
   console.log('[SIM] Fase 2: novo orquestrador carregando estado persistido.');
   const secondRun = await createOrquestrator(config);
   try {
-    const resumedTask = secondRun.getRootTask();
+    const resumedTask = secondRun.tasks.get(taskId);
     if (!resumedTask) {
       throw new Error('Nenhuma root task persistida para retomar');
     }

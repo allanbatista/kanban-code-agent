@@ -29,6 +29,7 @@
   "devDependencies": {
     "@eslint/js": "^9.0.0",
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.1",
     "eslint": "^9.0.0",
@@ -45,7 +46,8 @@
     "@fastify/static": "^9.1.3",
     "@fastify/websocket": "^11.2.0",
     "fastify": "^5.8.5",
-    "fs-native-extensions": "1.6.0",
+    "pg": "^8.23.1",
+    "synckit": "^0.12.3",
     "zod": "^4.4.3"
   },
   "pnpm": {

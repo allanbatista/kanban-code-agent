@@ -56,7 +56,6 @@ function jsonSchemaToTypeBox(schema: any, Type: any): any {
 }
 
 export class PiSdkAgentRunner implements AgentRunner {
-  private registry?: any;
   private settings?: any;
   private typeBox?: any;
 
@@ -97,21 +96,14 @@ export class PiSdkAgentRunner implements AgentRunner {
     const piSdk: any = await this.importPiSdk();
     const modelConfig = config.model as { provider: string; modelId: string };
 
-    if (!this.registry) {
-      const auth = piSdk.AuthStorage.inMemory();
-      this.registry = piSdk.ModelRegistry.inMemory(auth);
-      this.settings = piSdk.SettingsManager.inMemory({});
-      // Key do provider: settings vence quando não vazia, senão fallback envvar.
-      const provider = modelConfig.provider;
-      const envKey = provider.toUpperCase() + '_API_KEY';
-      const apiKey = this.apiKeyResolver?.(provider) ?? process.env[envKey];
-      if (apiKey) {
-        auth.setRuntimeApiKey(provider, apiKey);
-      }
-      await this.registry.refresh();
-    }
-
-    const model = this.registry.find(modelConfig.provider, modelConfig.modelId);
+    const auth = piSdk.AuthStorage.inMemory();
+    const registry = piSdk.ModelRegistry.inMemory(auth);
+    this.settings ??= piSdk.SettingsManager.inMemory({});
+    const provider = modelConfig.provider;
+    const apiKey = this.apiKeyResolver?.(provider) ?? process.env[provider.toUpperCase() + '_API_KEY'];
+    if (apiKey) auth.setRuntimeApiKey(provider, apiKey);
+    await registry.refresh();
+    const model = registry.find(provider, modelConfig.modelId);
     if (!model) {
       throw new Error(
         `Modelo ${modelConfig.provider}/${modelConfig.modelId} nao encontrado no Pi SDK`,
@@ -152,6 +144,9 @@ export class PiSdkAgentRunner implements AgentRunner {
     try {
       const sessionResult = await pi.createAgentSession({
         sessionManager,
+        authStorage: auth,
+        modelRegistry: registry,
+        settingsManager: this.settings,
         model,
         tools: config.tools,
         customTools: piTools,

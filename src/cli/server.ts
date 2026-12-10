@@ -64,30 +64,13 @@ export async function runServer(config: SwarmConfig): Promise<void> {
     staticDir: staticDirOpt,
   };
 
-  // startServer creates and returns the Fastify instance after listening
-  let server;
-  try {
-    server = await startServer(orquestrator, logger, serverOptions);
-  } catch (error) {
-    orquestrator.shutdown();
-    if ((error as { code?: string }).code === 'EADDRINUSE') {
-      logger.error(
-        `Porta ${config.port} ja esta em uso. Provavelmente ha um servidor antigo rodando. ` +
-          `Finalize-o (ex.: "fuser -k ${config.port}/tcp" ou "lsof -ti:${config.port} | xargs -r kill -9") e tente novamente.`,
-      );
-      process.exit(1);
-    }
-    throw error;
-  }
-
-  // Graceful shutdown
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let shuttingDown = false;
   const shutdown = async (exitCode: number) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logger.info('Recebido sinal de desligamento...');
     try {
-      await server.close();
+      await server?.close();
     } finally {
       orquestrator.shutdown();
     }
@@ -95,12 +78,25 @@ export async function runServer(config: SwarmConfig): Promise<void> {
     process.exit(exitCode);
   };
 
-  process.once('SIGINT', () => { void shutdown(0); });
-  process.once('SIGTERM', () => { void shutdown(0); });
   orquestrator.once('writer:failed', (error: Error) => {
     logger.error(error.message);
-    void shutdown(1);
+    if (server) void shutdown(1);
   });
+  try {
+    server = await startServer(orquestrator, logger, serverOptions);
+  } catch (error) {
+    orquestrator.shutdown();
+    if ((error as { code?: string }).code === 'EADDRINUSE') {
+      logger.error(`Porta ${config.port} já está em uso.`);
+    }
+    throw error;
+  }
+  if (orquestrator.storageFailure) {
+    await shutdown(1);
+    return;
+  }
+  process.once('SIGINT', () => { void shutdown(0); });
+  process.once('SIGTERM', () => { void shutdown(0); });
 
   printBanner(config, version);
 }

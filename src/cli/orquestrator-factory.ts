@@ -10,7 +10,9 @@ import type { AgentRunConfig, AgentRunResult } from '../application/pi-client.js
 import { PathSandbox } from '../infrastructure/filesystem/sandbox.js';
 import { EventStore } from '../infrastructure/persistence/event-store.js';
 import { SnapshotStore } from '../infrastructure/persistence/snapshot-store.js';
-import { TaskFileStore } from '../infrastructure/persistence/task-file-store.js';
+import { TaskStore } from '../infrastructure/persistence/task-store.js';
+import { PostgresDatabase } from '../infrastructure/persistence/postgres-database.js';
+import { TaskWorkspace } from '../infrastructure/filesystem/task-workspace.js';
 import type { SwarmConfig } from '../infrastructure/config.js';
 import { loadConfig } from '../infrastructure/config.js';
 import { PiSdkAgentRunner } from './pi-runner.js';
@@ -63,7 +65,7 @@ function createPiClient(config: SwarmConfig, settingsStore: SettingsStore): PiAg
 
 const AGENT_TOOLS = ['read', 'write', 'bash', 'edit', 'grep', 'find', 'ls'];
 
-function createCodexClient(config: SwarmConfig, dataDir: string): CodexAgentClient {
+function createCodexClient(config: SwarmConfig, dataDir: string, installationId: string): CodexAgentClient {
   const allowedModels: Record<string, { provider: string; modelId: string }> = {
     fast: config.models.fast,
     balanced: config.models.balanced,
@@ -75,7 +77,7 @@ function createCodexClient(config: SwarmConfig, dataDir: string): CodexAgentClie
   // SWARM_CODEX_SANDBOX=danger-full-access quando o processo ja roda isolado
   // (ex.: dentro do container do server) — o bwrap do codex nao funciona la.
   const sandboxPolicy = process.env.SWARM_CODEX_SANDBOX === 'danger-full-access' ? ('externalSandbox' as const) : undefined;
-  return new CodexAgentClient('', AGENT_TOOLS, allowedModels, 60, { codexHome, dataDir, sandboxPolicy });
+  return new CodexAgentClient('', AGENT_TOOLS, allowedModels, 60, { codexHome, dataDir, installationId, sandboxPolicy });
 }
 
 // ---------------------------------------------------------------------------
@@ -186,49 +188,51 @@ export async function createOrquestrator(
   options?: OrquestratorOptions,
 ): Promise<Orquestrator> {
   const resolvedConfig = config ?? loadConfig();
-  const sandbox = new PathSandbox(resolvedConfig.dataDir);
-  const dataDir = sandbox.getBaseDir();
-  // Store no mesmo base dir que a rota HTTP usa (settings.json é a fonte).
-  const settingsStore = new SettingsStore(dataDir);
-  // Roteia por task (agent resolvido). Ambos os clients nascem sob demanda; o
-  // codex nao exige binario/auth ate um run codex de fato ocorrer.
-  const piClient = new RoutingAgentClient(
-    () => createPiClient(resolvedConfig, settingsStore),
-    () => createCodexClient(resolvedConfig, dataDir),
-    () => settingsStore.getAgent(),
-  );
-  const agents = createAgents();
-
-  // Supervisor com CODEX_HOME e keys de provider resolvidas (settings->env),
-  // montadas/injetadas no worker docker. Em inproc esses campos ficam ociosos.
-  const workerSupervisor = new WorkerSupervisor(piClient, {
-    mode: resolvedConfig.isolation,
-    runTimeoutMs: resolvedConfig.runTimeoutMs,
-    dataDir,
-    codexHome: codexHomePath(dataDir),
-    workerEnv: resolveProviderEnv(resolvedConfig, settingsStore),
-  });
-
-  const deps: OrquestratorDeps = {
-    eventStore: new EventStore(sandbox),
-    snapshotStore: new SnapshotStore(sandbox),
-    taskFileStore: new TaskFileStore(sandbox),
-    sandbox,
-    agents,
-    piClient,
-    workerSupervisor,
-    models: {
-      fast: { ...resolvedConfig.models.fast, description: 'tarefas simples e baixo custo' },
-      balanced: { ...resolvedConfig.models.balanced, description: 'uso geral equilibrado' },
-      deep: { ...resolvedConfig.models.deep, description: 'tarefas complexas ou criticas' },
-    },
-  };
-
-  return new Orquestrator(deps, {
-    runTimeoutMs: resolvedConfig.runTimeoutMs,
-    maxConcurrentRuns: resolvedConfig.maxConcurrentRuns,
-    isolation: resolvedConfig.isolation,
-    defaultAgent: settingsStore.getAgent(),
-    ...(options ?? {}),
-  });
+  const database = new PostgresDatabase(resolvedConfig.databaseUrl);
+  try {
+    const sandbox = new PathSandbox(resolvedConfig.dataDir);
+    const dataDir = sandbox.getBaseDir();
+    const workspace = new TaskWorkspace(sandbox, database.installationId);
+    const settingsStore = new SettingsStore(database);
+    const piClient = new RoutingAgentClient(
+      () => createPiClient(resolvedConfig, settingsStore),
+      () => createCodexClient(resolvedConfig, dataDir, database.installationId),
+      () => settingsStore.getAgent(),
+    );
+    const workerSupervisor = new WorkerSupervisor(piClient, {
+      mode: resolvedConfig.isolation,
+      runTimeoutMs: resolvedConfig.runTimeoutMs,
+      dataDir: workspace.directory,
+      installationId: database.installationId,
+      codexHome: codexHomePath(dataDir),
+      workerEnv: () => resolveProviderEnv(resolvedConfig, settingsStore),
+    });
+    const deps: OrquestratorDeps = {
+      database,
+      eventStore: new EventStore(database),
+      snapshotStore: new SnapshotStore(database),
+      taskStore: new TaskStore(database),
+      settingsStore,
+      workspace,
+      sandbox,
+      agents: createAgents(),
+      piClient,
+      workerSupervisor,
+      models: {
+        fast: { ...resolvedConfig.models.fast, description: 'tarefas simples e baixo custo' },
+        balanced: { ...resolvedConfig.models.balanced, description: 'uso geral equilibrado' },
+        deep: { ...resolvedConfig.models.deep, description: 'tarefas complexas ou criticas' },
+      },
+    };
+    return new Orquestrator(deps, {
+      runTimeoutMs: resolvedConfig.runTimeoutMs,
+      maxConcurrentRuns: resolvedConfig.maxConcurrentRuns,
+      isolation: resolvedConfig.isolation,
+      defaultAgent: settingsStore.getAgent(),
+      ...options,
+    });
+  } catch (error) {
+    database.close();
+    throw error;
+  }
 }
