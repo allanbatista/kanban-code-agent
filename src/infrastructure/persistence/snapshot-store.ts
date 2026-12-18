@@ -1,109 +1,54 @@
-import { readFileSync, existsSync } from 'node:fs';
-import { AtomicWriter } from '../filesystem/atomic-writer.js';
-import { PathSandbox } from '../filesystem/sandbox.js';
-import type { SwarmEvent } from '../../domain/events.js';
 import type { SerializedTask, Task } from '../../domain/task.js';
-import type { ProjectData } from './project-file-store.js';
-
-/**
- * Persisted snapshot state.
- * Version field for future migration support.
- */
+import type { ProjectData } from '../../domain/project.js';
+import type { PostgresDatabase } from './postgres-database.js';
 
 export interface SnapshotData {
   tasks: SerializedTask[];
   rootTaskIds: string[];
+  lastSeq: number;
   nextSeq: number;
-  eventCount?: number;
+  eventCount: number;
+  projects: ProjectData[];
   version: number;
   timestamp: string;
-  projects?: ProjectData[];
-  // The event log is the append-only source of truth (events.jsonl); the
-  // snapshot no longer embeds it. Kept optional only to read legacy snapshots.
-  events?: SwarmEvent[];
 }
 
-/**
- * Snapshot persistence in `.swarm/state.snapshot.json`.
- * Uses atomic write with backup for safety.
- */
-
-const CURRENT_VERSION = 1;
-
 export class SnapshotStore {
-  private readonly snapshotPath: string;
+  constructor(private readonly database: PostgresDatabase) {}
 
-  constructor(private readonly sandbox: PathSandbox) {
-    this.snapshotPath = this.sandbox.resolve('.swarm/state.snapshot.json');
-  }
-
-  /**
-   * Serialize swarm state (tasks + roots + counters) to a snapshot file.
-   * The event log is NOT embedded — it lives append-only in events.jsonl — so a
-   * save is O(tasks) instead of O(tasks + every event ever recorded).
-   */
   saveSnapshot(
     tasks: Map<string, Task>,
     rootTaskIds: string[],
     nextSeq: number,
     projects: Iterable<ProjectData> = [],
-    eventCount?: number,
+    eventCount = nextSeq - 1,
   ): void {
-    const serializedTasks: SerializedTask[] = [];
-    for (const task of tasks.values()) {
-      serializedTasks.push(task.serialize());
-    }
-
     const snapshot: SnapshotData = {
-      tasks: serializedTasks,
+      tasks: Array.from(tasks.values(), (task) => ({ ...task.serialize(), chat: task.chat })),
       rootTaskIds,
+      lastSeq: nextSeq - 1,
       nextSeq,
       eventCount,
       projects: [...projects],
-      version: CURRENT_VERSION,
+      version: 1,
       timestamp: new Date().toISOString(),
     };
-
-    const content = JSON.stringify(snapshot, null, 2);
-    AtomicWriter.writeWithBackup(this.snapshotPath, content);
+    const { lastSeq, ...state } = snapshot;
+    this.database.query(
+      `INSERT INTO swarm_snapshot (last_seq, state) VALUES ($1, $2) ON CONFLICT (singleton)
+       DO UPDATE SET last_seq = EXCLUDED.last_seq, state = EXCLUDED.state`,
+      [lastSeq, state],
+    );
   }
 
-  /**
-   * Load and validate the current snapshot.
-   * Returns null if no snapshot exists or it is corrupted.
-   */
   loadSnapshot(): SnapshotData | null {
-    if (!existsSync(this.snapshotPath)) {
-      return null;
-    }
-
-    try {
-      const raw = readFileSync(this.snapshotPath, 'utf-8');
-      const data = JSON.parse(raw) as SnapshotData;
-
-      // Basic structural validation
-      if (!Array.isArray(data.tasks)) return null;
-      if (!Array.isArray(data.rootTaskIds)) return null;
-      if (typeof data.nextSeq !== 'number') return null;
-      if (typeof data.version !== 'number') return null;
-      if (typeof data.timestamp !== 'string') return null;
-
-      return data;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Manually trigger a backup of the current snapshot.
-   * Renames current snapshot to .bak, preserving it before next save.
-   */
-  backup(): void {
-    if (!existsSync(this.snapshotPath)) {
-      return;
-    }
-
-    const raw = readFileSync(this.snapshotPath, 'utf-8');
-    AtomicWriter.writeWithBackup(this.snapshotPath, raw);
+    const row = this.database.query<{ last_seq: string; state: Omit<SnapshotData, 'lastSeq'> }>(
+      'SELECT last_seq, state FROM swarm_snapshot WHERE singleton',
+    )[0];
+    if (!row || !row.state || !Array.isArray(row.state.tasks) || !Array.isArray(row.state.rootTaskIds) ||
+        !Array.isArray(row.state.projects) || row.state.version !== 1) return null;
+    const lastSeq = Number(row.last_seq);
+    if (!Number.isSafeInteger(lastSeq) || lastSeq < 0 || lastSeq + 1 !== row.state.nextSeq) return null;
+    return { ...row.state, lastSeq };
   }
 }

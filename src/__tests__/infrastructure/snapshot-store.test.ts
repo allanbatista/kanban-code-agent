@@ -1,127 +1,32 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
-import { PathSandbox } from '../../infrastructure/filesystem/sandbox.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Task } from '../../domain/task.js';
-
-function createTask(id: string, title: string): Task {
-  return new Task({ taskId: id, title, assignedTo: 'agent-1', depth: 0 }, false);
-}
-
-function createStore(): { store: SnapshotStore; dir: string } {
-  const dir = mkdtempSync(join(tmpdir(), 'ss-'));
-  const sandbox = new PathSandbox(dir);
-  return { store: new SnapshotStore(sandbox), dir };
-}
-
-function cleanup(dir: string) {
-  try { rmSync(dir, { recursive: true, force: true }); } catch {}
-}
+import { PostgresDatabase } from '../../infrastructure/persistence/postgres-database.js';
+import { SnapshotStore } from '../../infrastructure/persistence/snapshot-store.js';
+import { createTestDatabaseUrl, dropTestDatabase, queryTestDatabase } from '../_helpers/postgres.js';
 
 describe('SnapshotStore', () => {
-  describe('saveSnapshot + loadSnapshot', () => {
-    it('roundtrips snapshot data', () => {
-      const { store, dir } = createStore();
+  let url: string;
+  let db: PostgresDatabase;
+  beforeEach(() => { url = createTestDatabaseUrl(); db = new PostgresDatabase(url); });
+  afterEach(() => { db.close(); dropTestDatabase(url); });
 
-      const tasks = new Map<string, Task>();
-      const t1 = createTask('task_1', 'Task 1');
-      t1.status = 'RUNNING';
-      tasks.set('task_1', t1);
+  it('mantém uma projeção com cursor, chat e raízes após reabrir a instalação', () => {
+    const store = new SnapshotStore(db);
+    expect(store.loadSnapshot()).toBeNull();
+    const task = new Task({ taskId: 'task_1', title: 'Primeiro pedido', assignedTo: 'Manager', depth: 0 });
+    store.saveSnapshot(new Map([[task.taskId, task]]), [task.taskId], 2, [], 1);
+    task.appendChat('user', 'text', 'segundo');
+    store.saveSnapshot(new Map([[task.taskId, task]]), [task.taskId], 3, [], 2);
+    db.close();
+    db = new PostgresDatabase(url);
+    const checkpoint = new SnapshotStore(db).loadSnapshot();
+    expect(checkpoint).toMatchObject({ lastSeq: 2, rootTaskIds: ['task_1'], version: 1, projects: [] });
+    expect(checkpoint?.tasks[0].chat?.map((message) => message.text)).toEqual(['Primeiro pedido', 'segundo']);
+    expect(queryTestDatabase(url, 'SELECT count(*)::int AS count FROM swarm_snapshot')).toEqual([{ count: 1 }]);
+  });
 
-      store.saveSnapshot(tasks, ['task_1'], 2);
-
-      const loaded = store.loadSnapshot();
-      expect(loaded).not.toBeNull();
-      expect(loaded!.version).toBe(1);
-      expect(loaded!.rootTaskIds).toEqual(['task_1']);
-      expect(loaded!.nextSeq).toBe(2);
-      expect(loaded!.tasks).toHaveLength(1);
-      expect(loaded!.tasks[0].options.taskId).toBe('task_1');
-      expect(loaded!.tasks[0].status).toBe('RUNNING');
-      // The event log is no longer embedded in the snapshot (lives in events.jsonl).
-      expect(loaded!.events).toBeUndefined();
-      expect(loaded!.timestamp).toBeDefined();
-      cleanup(dir);
-    });
-
-    it('backup is created on save when file exists', () => {
-      const { store, dir } = createStore();
-
-      const tasks = new Map<string, Task>();
-      tasks.set('task_1', createTask('task_1', 'T1'));
-
-      store.saveSnapshot(tasks,['task_1'], 1);
-      store.saveSnapshot(tasks,['task_1'], 2);
-
-      const snapshotPath = join(dir, '.swarm', 'state.snapshot.json');
-      const bakPath = snapshotPath + '.bak';
-      expect(existsSync(bakPath)).toBe(true);
-      cleanup(dir);
-    });
-
-    it('version field is present', () => {
-      const { store, dir } = createStore();
-
-      const tasks = new Map<string, Task>();
-      store.saveSnapshot(tasks,[], 0);
-
-      const loaded = store.loadSnapshot();
-      expect(loaded!.version).toBe(1);
-      cleanup(dir);
-    });
-
-    it('load from empty returns null', () => {
-      const { store, dir } = createStore();
-      expect(store.loadSnapshot()).toBeNull();
-      cleanup(dir);
-    });
-
-    it('corrupted snapshot file returns null', () => {
-      const { store, dir } = createStore();
-      const snapshotPath = join(dir, '.swarm', 'state.snapshot.json');
-      const { mkdirSync } = require('node:fs');
-      mkdirSync(join(dir, '.swarm'), { recursive: true });
-      writeFileSync(snapshotPath, 'not valid json {{{');
-
-      expect(store.loadSnapshot()).toBeNull();
-      cleanup(dir);
-    });
-
-    it('missing required fields returns null', () => {
-      const { store, dir } = createStore();
-      const snapshotPath = join(dir, '.swarm', 'state.snapshot.json');
-      const { mkdirSync } = require('node:fs');
-      mkdirSync(join(dir, '.swarm'), { recursive: true });
-      writeFileSync(snapshotPath, JSON.stringify({ version: 1 }));
-
-      expect(store.loadSnapshot()).toBeNull();
-      cleanup(dir);
-    });
-
-    it('backup on empty store does nothing', () => {
-      const { store, dir } = createStore();
-      expect(() => store.backup()).not.toThrow();
-      cleanup(dir);
-    });
-
-    it('backup preserves existing snapshot', () => {
-      const { store, dir } = createStore();
-
-      const tasks = new Map<string, Task>();
-      tasks.set('task_1', createTask('task_1', 'T1'));
-      store.saveSnapshot(tasks,['task_1'], 1);
-
-      store.backup();
-
-      const snapshotPath = join(dir, '.swarm', 'state.snapshot.json');
-      const bakPath = snapshotPath + '.bak';
-      expect(existsSync(bakPath)).toBe(true);
-
-      const bakContent = JSON.parse(readFileSync(bakPath, 'utf-8'));
-      expect(bakContent.rootTaskIds).toEqual(['task_1']);
-      cleanup(dir);
-    });
+  it('descarta a projeção com estrutura inválida', () => {
+    queryTestDatabase(url, "INSERT INTO swarm_snapshot(last_seq, state) VALUES (0, '{}')");
+    expect(new SnapshotStore(db).loadSnapshot()).toBeNull();
   });
 });
