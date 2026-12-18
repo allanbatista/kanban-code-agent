@@ -1,0 +1,59 @@
+name: Testes
+run-name: Testes de ${{ github.event_name }} em ${{ github.sha }}
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Backend, interface e navegador
+    if: github.event_name == 'push' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    env:
+      COMPOSE_PROJECT_NAME: kanban-tests-${{ github.run_id }}-${{ github.run_attempt }}
+      POSTGRES_PORT: '0'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.2
+
+      - name: Instalar dependências
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir web install --frozen-lockfile
+
+      - name: Iniciar PostgreSQL de teste
+        run: |
+          docker compose up --detach --wait postgres
+          address=$(docker compose port postgres 5432)
+          echo "SWARM_DATABASE_URL=postgresql://kanban:kanban@$address/kanban" >> "$GITHUB_ENV"
+
+      - name: Testar o backend e a persistência
+        run: pnpm test
+      - name: Testar a interface
+        run: pnpm --dir web test
+
+      - name: Testar o quadro no navegador
+        env:
+          CHROME_NO_SANDBOX: '1'
+        run: |
+          archive="$RUNNER_TEMP/chrome-headless-shell.zip"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-headless-shell-linux64.zip
+          echo "175781202ddace36fc99c5f7ea3d610bb43a6e0bebe318ac61fd4480b0d3f693  $archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          CHROME_BIN="$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell" pnpm test:browser
+
+      - name: Remover o ambiente de teste
+        if: always()
+        run: docker compose down --volumes

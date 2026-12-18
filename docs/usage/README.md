@@ -2,14 +2,45 @@
 
 Sistema de orquestração multi-agent com interface web kanban.
 
-## Instalação
+## Desenvolvimento com Docker Compose
+
+Com Docker e Compose 2.24 ou superior, execute na raiz do checkout.
 
 ```bash
-pnpm install
-pnpm build
+docker compose up --build --detach --wait
+curl --fail http://127.0.0.1:35000/health
 ```
 
-Requer Node.js 22+.
+Abra `http://127.0.0.1:35000`, clique em **+**, escreva uma mensagem e escolha **Criar**. O cartão aparece no Inbox como pendente. O quadro e essa operação funcionam com as configurações locais incluídas. Para executar um agente, configure o provedor em **Settings → Providers**.
+
+A composição publica HTTP e PostgreSQL em `127.0.0.1`. As portas padrão são `35000` e `5432`. Para escolher outras, defina `SWARM_PORT` e `POSTGRES_PORT` no shell ou em um `.env` opcional. O endereço do quadro usa o valor de `SWARM_PORT`.
+
+O volume `postgres-data` guarda o banco e `runtime-data` guarda o ambiente de trabalho dos agentes. Para encerrar e retomar com os mesmos dados, use o mesmo projeto do Compose em ambos os comandos.
+
+```bash
+docker compose down
+docker compose up --detach --wait
+```
+
+Para consultar o banco de desenvolvimento, execute `docker compose exec postgres psql -U kanban -d kanban`. Ao atualizar uma instalação anterior, o primeiro quadro de um PostgreSQL novo começa vazio. Os dados históricos em arquivos permanecem no diretório de origem.
+
+## Instalação para execução no host
+
+Use Node.js 24 e pnpm 10. O comando a seguir inicia apenas o PostgreSQL local para usar `server` ou `run` pelo terminal.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --dir web install --frozen-lockfile
+pnpm build
+docker compose up --detach --wait postgres
+export SWARM_DATABASE_URL="postgresql://kanban:kanban@$(docker compose port postgres 5432)/kanban"
+```
+
+Se o servidor da composição já estiver ativo, use `docker compose stop kanban` antes de executar a CLI contra o mesmo banco.
+
+## Testes no GitHub Actions
+
+O workflow **Testes** verifica o backend com PostgreSQL, a interface e o fluxo do quadro em Chrome Headless Shell. Ele roda em push na `master` e nos PRs prontos quando são abertos, reabertos, promovidos a prontos ou recebem novos commits. O título da execução identifica o evento e o SHA testado. Cada execução cria seu próprio ambiente de banco.
 
 ## Modos de Execução
 
@@ -23,12 +54,13 @@ pnpm start:server
 pnpm start -- server
 ```
 
-Acesse `http://localhost:3000` para a interface web.
+Acesse `http://127.0.0.1:35000` para a interface web na porta padrão.
 
 Variáveis de ambiente (servidor):
 - `SWARM_PORT` — porta do servidor (default: 35000)
 - `SWARM_HOST` — host de bind (default: `::`, dual-stack IPv4/IPv6)
-- `SWARM_DATA_DIR` — diretório de dados (default: `~/.kca`)
+- `SWARM_DATABASE_URL` — conexão ao PostgreSQL do estado durável
+- `SWARM_DATA_DIR` — diretório local de execução dos agentes, Git e autenticação nativa (padrão `~/.kca`)
 - `SWARM_LOG_LEVEL` — nível de log (default: `info`)
 - `SWARM_RUN_TIMEOUT_MS` — timeout por run (default: 300000)
 - `SWARM_MAX_CONCURRENT_RUNS` — limite de runs simultâneas (default: 4)
@@ -58,7 +90,7 @@ Agents / Codex (opcionais):
 Credenciais Git:
 - `CREDENTIALS_DIRECTORY` ou `SWARM_GIT_TOKEN` — token Git usado via `GIT_ASKPASS`, sem gravar o token em `.swarm`
 
-Os comandos `server` e `run` mantêm um bloqueio exclusivo no diretório de dados durante a execução. Para executar instâncias simultâneas, escolha um `SWARM_DATA_DIR` por instância. Ao encerrar ou interromper o processo, o sistema operacional libera o bloqueio. O próximo processo recupera o histórico a partir do último snapshot. Se eventos incompatíveis de escritores antigos reutilizaram uma identidade, a inicialização informa os registros em conflito e preserva os dados para reconciliação.
+Os comandos `server` e `run` mantêm um escritor exclusivo por banco da instalação. Ao encerrar o escritor, o próximo processo pode assumir e recuperar os eventos confirmados. Para executar instalações independentes em paralelo, configure bancos e diretórios de execução distintos.
 
 ### Modo Runner (CLI)
 
@@ -94,7 +126,7 @@ Duas implementações de agent rodam em paralelo em tasks diferentes:
 Seleção:
 
 - **Default global** — Settings → Providers → "Agent default" (`Pi`|`Codex`),
-  persistido em `.swarm/settings.json` (0600) e usado por tasks que não
+  persistido no PostgreSQL e usado por tasks que não
   especificam agent.
 - **Override por task** — o dialog "Nova Tarefa" tem um seletor de `Agent`;
   a task carrega `runtimeConfig.agent` e faz round-trip em snapshot/replay.
@@ -249,7 +281,7 @@ GET    /api/events/:taskId     Stream filtrado por task
 
 ### WebSocket
 ```
-ws://localhost:3000/ws
+ws://127.0.0.1:35000/ws
 ```
 
 Mensagens:
@@ -259,28 +291,7 @@ Mensagens:
 
 ## Estrutura de Dados
 
-```
-.swarm/
-├── events/
-│   └── current.jsonl     # Event log append-only
-├── state.snapshot.json    # Snapshot do estado
-├── logs/
-│   ├── orchestrator.jsonl # Logs do orquestrador
-│   └── audit.jsonl        # Trilha de auditoria
-├── projects/
-│   └── {slug}/
-│       ├── project.json   # Configuração do projeto
-│       └── repo.git/      # Mirror Git compartilhado
-└── tasks/
-    └── {taskId}/
-        ├── task.yml       # Estado da task
-        ├── chat.jsonl     # Histórico de chat
-        ├── session.jsonl  # Sessão Pi
-        ├── artifacts.yaml # Artefatos
-        ├── attachments/   # Anexos
-        ├── artifacts/     # Artefatos gerados
-        └── workspace/     # CWD isolado da execução
-```
+O PostgreSQL guarda os eventos, as projeções reconstruíveis, as tarefas, o chat, os projetos, as configurações, os anexos e os artefatos. Os arquivos usados por Git e pelos agentes durante o trabalho ficam em `SWARM_DATA_DIR`. O login nativo do Codex continua em `CODEX_HOME`.
 
 ## Configuração via Arquivo
 
